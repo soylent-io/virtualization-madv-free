@@ -5,7 +5,7 @@ A patch for Virtualization.framework so that inflating the virtio memory balloon
 > [!WARNING]
 > This modifies the macOS system volume. It needs System Integrity Protection (SIP), the sealed system volume and AMFI (Apple's code-signing enforcement) disabled, which removes core macOS security protections. Use it only on a machine you're prepared to weaken, and keep backups.
 >
-> **Tested on Intel:** the patched service runs VMs and the balloon now uses `MADV_FREE`. But so far the host footprint barely drops (see Status). Apple Silicon is untested.
+> **Tested on Intel:** the patched service runs and the balloon now calls `MADV_FREE`, but it doesn't yet return memory to the host: the footprint barely drops (see Status). Apple Silicon is untested.
 
 ## The problem
 
@@ -136,7 +136,7 @@ Remove the boot-args with `sudo nvram -d boot-args`. Turn FileVault back on if y
 
 **Verified:**
 - `patch.py` changes exactly one instruction per slice. Tested offline on a copy of the 25G342 binary.
-- **The patch works on Intel** (Core i5-1038NG7, macOS 26.7.3) with SIP disabled and the binary ad-hoc signed:
+- **The patch runs on Intel, but doesn't yet return memory** (Core i5-1038NG7, macOS 26.7.3, SIP disabled, binary ad-hoc signed):
   - Virtualization.framework launches the patched service and VMs boot.
   - Inflating the balloon now goes through `MADV_FREE`'s discard path: `vm.free_shared` rose 12 → 1043 on the first inflate and 1043 → 2814 on a second run. It counts calls per mapping, not pages.
   - Deflating works: the guest reused 600 MiB afterwards without problems.
