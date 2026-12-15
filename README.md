@@ -48,6 +48,11 @@ Patching invalidates Apple's signature. `install.sh` re-signs the binary ad hoc,
 
 ## Install on an Intel Mac
 
+0. **FileVault:** turn it off first, or `csrutil authenticated-root disable` fails. Use System Settings → Privacy & Security → FileVault → Turn Off, or run:
+   ```bash
+   sudo fdesetup disable
+   ```
+   Wait until `fdesetup status` reports "FileVault is Off." Decryption runs in the background and can take a while.
 1. **Recovery:** restart holding Cmd-R, then run in Utilities → Terminal:
    ```bash
    csrutil disable
@@ -66,6 +71,11 @@ Patching invalidates Apple's signature. `install.sh` re-signs the binary ad hoc,
 
 ## Install on an Apple Silicon Mac
 
+0. **FileVault:** turn it off first, or `csrutil authenticated-root disable` fails. Use System Settings → Privacy & Security → FileVault → Turn Off, or run:
+   ```bash
+   sudo fdesetup disable
+   ```
+   Wait until `fdesetup status` reports "FileVault is Off." Decryption runs in the background and can take a while.
 1. **Recovery:** shut down, hold the power button until "Loading startup options" appears, then choose Options. In Utilities → Terminal, run:
    ```bash
    csrutil disable
@@ -120,7 +130,7 @@ csrutil authenticated-root enable
 csrutil enable
 ```
 
-Remove the boot-args with `sudo nvram -d boot-args`. On Apple Silicon, also set Full Security in Startup Security Utility.
+Remove the boot-args with `sudo nvram -d boot-args`. Turn FileVault back on if you want it (`sudo fdesetup enable`). On Apple Silicon, also set Full Security in Startup Security Utility.
 
 ## Status and open questions
 

@@ -13,8 +13,8 @@ ARCH=$(uname -m)
 die() { echo "error: $*" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "run with sudo"
-csrutil status | grep -q "disabled" || die "SIP is enabled (csrutil disable in Recovery)"
-csrutil authenticated-root status | grep -q "Disabled" ||
+csrutil status | grep -qi "status: disabled" || die "SIP is enabled (csrutil disable in Recovery)"
+csrutil authenticated-root status | grep -qi "status: disabled" ||
     die "authenticated root is enabled (csrutil authenticated-root disable in Recovery)"
 ARGS=$(nvram boot-args 2>/dev/null | cut -f2- || true)
 [[ "$ARGS" == *amfi_get_out_of_my_way=1* ]] || die "boot-args lacks amfi_get_out_of_my_way=1"
