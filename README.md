@@ -45,7 +45,7 @@ Guest RAM is not wired. Pages stay referenced and modified while they're mapped 
 - On `madvise(MADV_FREE_REUSE)` (deflate), it maps the pages back with `hv_vm_map` before the call returns, so before the guest is told.
 - Other calls pass through. It logs to subsystem `io.soylent.vzunmap`.
 
-`install.sh` adds a weak load command for `/Library/Application Support/virtualization-madv-free/libvzunmap.dylib` to the service (`add_dylib.py`) and installs the library there. After that, `sudo interpose/update.sh` replaces the library without a reboot; VMs started afterwards load it. To turn it off, create `vzunmap.disable` in that folder or delete the library.
+`install.sh` no longer applies the `madvise` patch: the library handles the original `MADV_FREE_REUSABLE` call. `patch.py` stays for reference. `install.sh` adds a weak load command for `/Library/Application Support/virtualization-madv-free/libvzunmap.dylib` to the service (`add_dylib.py`) and installs the library there. After that, `sudo interpose/update.sh` replaces the library without a reboot; VMs started afterwards load it. To turn it off, create `vzunmap.disable` in that folder or delete the library.
 
 Tested with `epttest balloon` (inflate in 1 MiB pieces, wait, deflate, guest writes again):
 
@@ -73,7 +73,7 @@ Patching invalidates Apple's signature. `install.sh` re-signs the binary ad hoc,
 
 ## Requirements
 
-- Xcode Command Line Tools (`xcode-select --install`), for `otool` and `/usr/bin/python3`.
+- Xcode Command Line Tools (`xcode-select --install`), for `clang` and `/usr/bin/python3`.
 - An admin account.
 - **Every macOS update replaces the system volume**, so run `install.sh` again after updating.
 
@@ -129,7 +129,7 @@ Patching invalidates Apple's signature. `install.sh` re-signs the binary ad hoc,
 1. Checks that SIP, authenticated root and AMFI are off, and that the boot-args are set.
 2. Mounts the system volume under the booted snapshot, read-write, at `/private/var/tmp/vz-madv-free-mnt`.
 3. Saves the original binary once per macOS build to `/Library/Application Support/virtualization-madv-free/<build>/`.
-4. Patches the binary, adds the load command for `libvzunmap.dylib` and re-signs it ad hoc, with its original entitlements plus `com.apple.security.cs.disable-library-validation`, and hardened runtime.
+4. Adds the load command for `libvzunmap.dylib` and re-signs it ad hoc, with its original entitlements plus `com.apple.security.cs.disable-library-validation`, and hardened runtime.
 5. Builds and installs `libvzunmap.dylib`, installs the binary on the mounted volume and blesses a new boot snapshot with `bless --create-snapshot`.
 
 ## Verify
@@ -138,15 +138,23 @@ After restarting:
 
 ```bash
 F=/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
-otool -arch $(uname -m | sed 's/arm64/arm64e/') -tV $F | grep -B2 "_madvise$"
+otool -L $F | grep vzunmap
 ```
 
-The advice before the call should show `#0x5` or `$0x5`. Then:
+It should list `libvzunmap.dylib (…, weak)`. Then:
 
 1. Start a VM with a balloon device.
 2. In the guest, allocate and free memory, for example `dd if=/dev/zero of=/dev/null bs=600M count=1`.
 3. Lower `targetVirtualMachineMemorySize`, for example with `container update --memory 200M <id>` in container's `memory-balloon` branch.
-4. Watch `footprint <pid of com.apple.Virtualization.VirtualMachine>`. Because `MADV_FREE` is lazy, the drop can take a minute or two.
+4. Watch `footprint <pid of com.apple.Virtualization.VirtualMachine>` and `log stream --predicate 'subsystem == "io.soylent.vzunmap"'`. Because `MADV_FREE` is lazy, the drop can take a few minutes.
+
+## Restore the original binary
+
+```bash
+sudo ./restore.sh
+```
+
+This puts the original binary, saved by `install.sh` for the running macOS build, back on the system volume and blesses a new snapshot. Restart. Protections stay off, so `install.sh` can be run again later.
 
 ## Uninstall
 
@@ -191,10 +199,10 @@ Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical
 
 ## Files
 
-- `patch.py`: the `madvise` advice patcher.
+- `patch.py`: the `madvise` advice patcher (not used by `install.sh`).
 - `add_dylib.py`: adds a weak dylib load command to each slice.
 - `interpose/`: `vzunmap.c`, `build.sh`, `update.sh`.
-- `install.sh`, `uninstall.sh`: install and uninstall scripts.
+- `install.sh`, `restore.sh`, `uninstall.sh`: install, restore the original binary, and return to the sealed snapshot.
 - `tools/memtest.c`, `tools/epttest.c`, `tools/hv.entitlements`: the standalone tests. Build them with:
   ```bash
   clang -framework Hypervisor tools/memtest.c -o memtest

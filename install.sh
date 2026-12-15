@@ -1,6 +1,7 @@
 #!/bin/bash
-# Patches the Virtualization.framework VM service on the system volume, makes it load
-# libvzunmap.dylib (interpose/), and blesses a new boot snapshot. Requires SIP, authenticated root and AMFI to be disabled (see README).
+# Makes the Virtualization.framework VM service on the system volume load libvzunmap.dylib
+# (interpose/) and blesses a new boot snapshot. Starts from the original binary, saved once
+# per macOS build; restore.sh puts that original back. Requires SIP, authenticated root and AMFI to be disabled (see README).
 set -euo pipefail
 
 REL=System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
@@ -23,7 +24,7 @@ ARGS=$(nvram boot-args 2>/dev/null | cut -f2- || true)
 if [ "$ARCH" = arm64 ] && [[ "$ARGS" != *-arm64e_preview_abi* ]]; then
     die "boot-args lacks -arm64e_preview_abi (needed to run a re-signed arm64e binary)"
 fi
-xcrun -f otool >/dev/null 2>&1 && xcrun -f clang >/dev/null 2>&1 || die "install Xcode Command Line Tools (xcode-select --install)"
+xcrun -f clang >/dev/null 2>&1 || die "install Xcode Command Line Tools (xcode-select --install)"
 
 # The root file system is a snapshot of the system volume: mount the volume itself.
 SNAP=$(diskutil info / | awk '/Device Node:/ {print $3}')
@@ -42,8 +43,7 @@ SRC="$BACKUP/com.apple.Virtualization.VirtualMachine"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-/usr/bin/python3 "$HERE/patch.py" "$SRC" "$TMP/vm.1"
-/usr/bin/python3 "$HERE/add_dylib.py" "$TMP/vm.1" "$TMP/vm" "$DYLIB"
+/usr/bin/python3 "$HERE/add_dylib.py" "$SRC" "$TMP/vm" "$DYLIB"
 codesign -d --entitlements - --xml "$SRC" > "$TMP/entitlements.plist"
 /usr/libexec/PlistBuddy -c "Add :com.apple.security.cs.disable-library-validation bool true" "$TMP/entitlements.plist"
 codesign -f -s - --options runtime --entitlements "$TMP/entitlements.plist" "$TMP/vm"
