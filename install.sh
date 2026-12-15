@@ -16,8 +16,8 @@ ARCH=$(uname -m)
 die() { echo "error: $*" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "run with sudo"
-csrutil status | grep -qi "status: disabled" || die "SIP is enabled (csrutil disable in Recovery)"
-csrutil authenticated-root status | grep -qi "status: disabled" ||
+grep -qi "status: disabled" <<< "$(csrutil status)" || die "SIP is enabled (csrutil disable in Recovery)"
+grep -qi "status: disabled" <<< "$(csrutil authenticated-root status)" ||
     die "authenticated root is enabled (csrutil authenticated-root disable in Recovery)"
 ARGS=$(nvram boot-args 2>/dev/null | cut -f2- || true)
 [[ "$ARGS" == *amfi_get_out_of_my_way=1* ]] || die "boot-args lacks amfi_get_out_of_my_way=1"
@@ -31,7 +31,7 @@ SNAP=$(diskutil info / | awk '/Device Node:/ {print $3}')
 DEV=${SNAP%s[0-9]*}
 [ "$DEV" != "$SNAP" ] || die "/ is not a snapshot ($SNAP)"
 mkdir -p "$MNT"
-mount | grep -q " on $MNT " || mount -o nobrowse -t apfs "$DEV" "$MNT"
+grep -q " on $MNT " <<< "$(mount)" || mount -o nobrowse -t apfs "$DEV" "$MNT"
 TARGET="$MNT/$REL"
 [ -f "$TARGET" ] || die "$TARGET not found"
 
@@ -58,4 +58,4 @@ else
     bless --folder "$MNT/System/Library/CoreServices" --bootefi --create-snapshot
 fi
 echo "Patched. Reboot to boot the new snapshot. Original saved in $BACKUP."
-echo "Later changes to libvzunmap.dylib need no reboot: run interpose/update.sh, then restart the VM."
+echo "Later changes to libvzunmap.dylib need no reboot: run update.sh, then restart the VM."

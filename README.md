@@ -45,7 +45,7 @@ Guest RAM is not wired. Pages stay referenced and modified while they're mapped 
 - On `madvise(MADV_FREE_REUSE)` (deflate), it maps the pages back with `hv_vm_map` before the call returns, so before the guest is told.
 - Other calls pass through. It logs to subsystem `io.soylent.vzunmap`.
 
-`install.sh` no longer applies the `madvise` patch: the library handles the original `MADV_FREE_REUSABLE` call. `patch.py` stays for reference. `install.sh` adds a weak load command for `/Library/Application Support/virtualization-madv-free/libvzunmap.dylib` to the service (`add_dylib.py`) and installs the library there. After that, `sudo interpose/update.sh` replaces the library without a reboot; VMs started afterwards load it. To turn it off, create `vzunmap.disable` in that folder or delete the library.
+`install.sh` no longer applies the `madvise` patch: the library handles the original `MADV_FREE_REUSABLE` call. `patch.py` stays for reference. `install.sh` adds a weak load command for `/Library/Application Support/virtualization-madv-free/libvzunmap.dylib` to the service (`add_dylib.py`) and installs the library there. After that, `sudo ./update.sh` replaces the library without a reboot; VMs started afterwards load it. To turn it off, create `vzunmap.disable` in that folder or delete the library.
 
 Tested with `epttest balloon` (inflate in 1 MiB pieces, wait, deflate, guest writes again):
 
@@ -162,7 +162,7 @@ This puts the original binary, saved by `install.sh` for the running macOS build
 sudo ./uninstall.sh
 ```
 
-This runs `bless --mount / --last-sealed-snapshot`. Restart, then in Recovery run:
+This runs `bless … --bootefi --last-sealed-snapshot` (`--folder /System/Library/CoreServices` on Intel, `--mount /` on Apple Silicon). Restart, then in Recovery run:
 
 ```bash
 csrutil authenticated-root enable
@@ -199,10 +199,13 @@ Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical
 
 ## Files
 
-- `patch.py`: the `madvise` advice patcher (not used by `install.sh`).
-- `add_dylib.py`: adds a weak dylib load command to each slice.
-- `interpose/`: `vzunmap.c`, `build.sh`, `update.sh`.
-- `install.sh`, `restore.sh`, `uninstall.sh`: install, restore the original binary, and return to the sealed snapshot.
+- `install.sh`: makes the VM service load `libvzunmap.dylib`, installs the library, blesses a new snapshot.
+- `update.sh`: rebuilds and installs `libvzunmap.dylib`; no reboot, restart the VM.
+- `restore.sh`: puts the saved Apple original back and blesses a new snapshot; protections stay off.
+- `uninstall.sh`: boots Apple's last sealed snapshot, so protections can be turned back on.
+- `add_dylib.py`: adds a weak dylib load command to each slice; used by `install.sh`.
+- `interpose/vzunmap.c`: the library. `interpose/build.sh OUT` builds it; used by `install.sh` and `update.sh`.
+- `patch.py`: the `madvise` advice patcher (7 → 5); not used by `install.sh` anymore.
 - `tools/memtest.c`, `tools/epttest.c`, `tools/hv.entitlements`: the standalone tests. Build them with:
   ```bash
   clang -framework Hypervisor tools/memtest.c -o memtest

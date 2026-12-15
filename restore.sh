@@ -12,14 +12,14 @@ die() { echo "error: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run with sudo"
 [ -f "$SRC" ] || die "no backup for this macOS build: $SRC"
 # A bare copy fails codesign -v (its signature binds the bundle's Info.plist): check the signer.
-codesign -dvv "$SRC" 2>&1 | grep -q "^Authority=macOS Software Signing$" ||
-    die "backup is not signed by Apple: $SRC"
+SIG=$(codesign -dvv "$SRC" 2>&1 || true)
+grep -qx "Authority=macOS Software Signing" <<< "$SIG" || die "backup is not signed by Apple: $SRC"
 
 SNAP=$(diskutil info / | awk '/Device Node:/ {print $3}')
 DEV=${SNAP%s[0-9]*}
 [ "$DEV" != "$SNAP" ] || die "/ is not a snapshot ($SNAP)"
 mkdir -p "$MNT"
-mount | grep -q " on $MNT " || mount -o nobrowse -t apfs "$DEV" "$MNT"
+grep -q " on $MNT " <<< "$(mount)" || mount -o nobrowse -t apfs "$DEV" "$MNT"
 TARGET="$MNT/$REL"
 [ -f "$TARGET" ] || die "$TARGET not found"
 
