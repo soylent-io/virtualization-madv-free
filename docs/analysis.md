@@ -5,9 +5,9 @@ Host: Intel Core i5-1038NG7, 16 GiB, macOS 26.7.3 (25G342). Evidence only; anyth
 ### Answer
 
 - **No, not with Virtualization.framework as shipped, and nothing outside it can change that.** The balloon takes memory from the guest, but the VM process's footprint doesn't drop.
-- **The cause is one call in Virtualization.framework.** On inflate it runs `madvise(MADV_FREE_REUSABLE)` on guest RAM, which XNU skips for this kind of memory.
-- **`MADV_FREE` would work.** On memory allocated exactly like VZ guest RAM, including the hypervisor mapping, it frees the pages lazily: the footprint dropped by the full 128 MiB within 48–123 s.
-- **Only Apple can change it**, by using `MADV_FREE` for balloon pages or by not ledger-tagging guest RAM. Bug report draft: `apple-feedback.md`.
+- **The first cause is one call in Virtualization.framework.** On inflate it runs `madvise(MADV_FREE_REUSABLE)` on guest RAM, which XNU skips for this kind of memory.
+- **Switching to `MADV_FREE` isn't enough.** In a standalone test it freed memory allocated like VZ guest RAM, but those pages were never touched by a guest. With the binary patched to use `MADV_FREE`, a real VM returned only ~40 MB of ~560 MiB ballooned, even under critical pressure (section 6). Guest RAM is not wired. Why pageout keeps the touched pages is unverified; the EPT mapping's referenced/modified bits are a candidate.
+- **Only Apple can fix it**, inside Virtualization.framework or xnu. Bug report draft: `apple-feedback.md`.
 
 ### 1. How VZ allocates guest RAM
 
@@ -60,8 +60,9 @@ Standalone program `tools/memtest.c`. It allocates 256 MiB exactly like VZ, opti
 
 ### 5. What only Apple can change
 
-1. Use `MADV_FREE` (or a direct discard) for inflated balloon pages instead of `MADV_FREE_REUSABLE`, or
-2. allocate guest RAM without `MAP_MEM_LEDGER_TAGGED`, or
-3. make XNU's `vm_map_reusable_pages` handle ledger-tagged objects.
+Virtualization.framework needs a balloon discard that actually frees pages the guest has touched, and drops them from the process footprint.
+- `MADV_FREE_REUSABLE` is skipped for ledger-tagged guest RAM.
+- `MADV_FREE` was tested and is not sufficient (section 6).
+- Whether not ledger-tagging guest RAM, or changing `vm_map_reusable_pages`, would be enough is **unverified**. The pages touched through EPT may hit the same pageout behavior.
 
-Free page reporting (`VIRTIO_BALLOON_F_REPORTING`) would also need the same host-side discard.
+Free page reporting (`VIRTIO_BALLOON_F_REPORTING`) would need the same working discard.

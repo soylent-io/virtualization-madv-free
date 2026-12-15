@@ -15,7 +15,7 @@ Cause, from the disassembly of the shipping binary (the arm64e slice has the sam
 2. **The mapping entries get `use_pmap = FALSE`.** `vm_map_enter()` does this for ledger-tagged objects ("purgeable (or tagged) objects have their own ledgers", vm_map.c).
 3. **The balloon's madvise is a no-op on those entries.** For inflated pages the balloon calls `madvise(addr, len, MADV_FREE_REUSABLE)`. `vm_map_reusable_pages()` skips entries with `!use_pmap`: it only increments `vm.reusable_pages_shared` and returns success. Nothing is freed or uncharged.
 
-`MADV_FREE` (the `vm_map_msync(VM_SYNC_KILLPAGES)` path) has no such check. On memory allocated the same way, including after `hv_vm_map()`, it does release the pages: footprint drops once the pageout daemon reclaims them.
+`MADV_FREE` (the `vm_map_msync(VM_SYNC_KILLPAGES)` path) has no such check, but switching to it is not enough. On memory allocated the same way and mapped with `hv_vm_map()`, it releases the pages, but only if the guest never touched them. With the shipping binary patched to call `MADV_FREE` on inflate (SIP disabled, ad-hoc signed), a real VM took the discard path (`vm.free_shared` rose), yet the footprint stayed at 862 MB without pressure. Under critical memory pressure it dropped only ~40 MB of ~560 MiB ballooned. Guest RAM is not wired: the footprint grew 1.8 GB on a 1.8 GiB guest write while system wired pages didn't.
 
 ## Steps to reproduce
 
@@ -40,16 +40,23 @@ Measured on a MacBook Pro (Intel Core i5-1038NG7, 16 GiB), macOS 26.7.3 (25G342)
 - **A:** footprint 864–865 MB before and after inflating, unchanged after 60 s. During one inflate of about 168,000 pages, `vm.reusable_pages_shared` rose by 1,243.
 - **B, footprint of the 256 MiB test region after advising 128 MiB of it:**
 
-| advice | anonymous private memory | VZ-style + `hv_vm_map` |
+| advice | anonymous private memory | VZ-style + `hv_vm_map` (no guest access) |
 |---|---|---|
 | `MADV_FREE_REUSABLE` | 256 → 128 MiB at once | 257 MiB, unchanged after 33 s |
 | `MADV_FREE` | 256 → 128 MiB (lazy) | 257 → 129 MiB at +123 s (lazy) |
 
-## Suggested fix (any one)
+In B the pages were never touched by a guest. In a real VM with `MADV_FREE` patched in, pages the guest had written were not released (see Description).
 
-- In the balloon inflate handler, release pages with `MADV_FREE`, or another discard that works on ledger-tagged objects, instead of `MADV_FREE_REUSABLE`.
-- Make `vm_map_reusable_pages()` handle ledger-tagged `COPY_NONE` objects with no shadow, as it does `use_pmap` entries.
-- Allocate guest RAM without `MAP_MEM_LEDGER_TAGGED`.
+## Requested fix
+
+Make balloon inflate actually free pages the guest has touched and remove them from the VM process's footprint.
+
+`MADV_FREE_REUSABLE` is skipped for this ledger-tagged memory, and `MADV_FREE` was tested and does not achieve it either. Possible directions:
+- handle ledger-tagged objects in `vm_map_reusable_pages()`;
+- allocate guest RAM without `MAP_MEM_LEDGER_TAGGED`;
+- an explicit discard that also clears the EPT mappings.
+
+We couldn't verify these from outside.
 
 ## Related request
 

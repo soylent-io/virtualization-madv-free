@@ -1,6 +1,6 @@
 # virtualization-madv-free
 
-A patch for Virtualization.framework so that inflating the virtio memory balloon actually returns memory to macOS.
+An experimental patch for Virtualization.framework that makes the virtio memory balloon release inflated pages with `MADV_FREE` instead of `MADV_FREE_REUSABLE`. It tests whether that returns ballooned memory to macOS. **Result so far: it doesn't**, for pages the guest has written.
 
 > [!WARNING]
 > This modifies the macOS system volume. It needs System Integrity Protection (SIP), the sealed system volume and AMFI (Apple's code-signing enforcement) disabled, which removes core macOS security protections. Use it only on a machine you're prepared to weaken, and keep backups.
@@ -16,9 +16,9 @@ A patch for Virtualization.framework so that inflating the virtio memory balloon
   - `mach_vm_map(..., VM_FLAGS_OVERWRITE | VM_MAKE_TAG(240))`.
 - **Mapping.** For ledger-tagged objects, xnu's `vm_map_enter` sets `use_pmap = FALSE`.
 - **The skip.** On inflate, the balloon calls `madvise(MADV_FREE_REUSABLE)`. `vm_map_reusable_pages` skips `!use_pmap` entries: it only increments `vm.reusable_pages_shared`, and nothing is freed.
-- **What works.** `MADV_FREE` (`vm_map_msync(VM_SYNC_KILLPAGES)`) has no such check. It frees these pages lazily, when the pageout daemon reclaims them.
+- **The idea tested here.** `MADV_FREE` (`vm_map_msync(VM_SYNC_KILLPAGES)`) has no such check. In a standalone test it freed this kind of memory lazily, but only for pages that were never touched through the hypervisor mapping. In a real VM it returned almost nothing (see Status).
 
-Measured on Intel, macOS 26.7.3 (25G342), with `tools/memtest.c`: 256 MiB allocated like Virtualization.framework, mapped with `hv_vm_map`, then 128 MiB advised.
+Standalone test on Intel, macOS 26.7.3 (25G342), with `tools/memtest.c`: 256 MiB allocated like Virtualization.framework, mapped with `hv_vm_map` (never touched by a guest), then 128 MiB advised.
 
 | advice | footprint |
 |---|---|
