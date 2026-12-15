@@ -25,6 +25,37 @@ Standalone test on Intel, macOS 26.7.3 (25G342), with `tools/memtest.c`: 256 MiB
 | `MADV_FREE_REUSABLE` (what VZ uses) | 257 MiB, unchanged |
 | `MADV_FREE` | 257 → 129 MiB within 123 s |
 
+### Why `MADV_FREE` alone doesn't work: the EPT mapping
+
+`tools/epttest.c` maps 2 GiB like Virtualization.framework, runs a minimal guest that writes 1.5 GiB through EPT, then applies `MADV_FREE` and watches `mincore()` and the footprint (Intel, no memory pressure):
+
+| case | referenced / modified pages | footprint |
+|---|---|---|
+| host wrote the pages | 0 / 0 | freed |
+| guest wrote them, still mapped in EPT | 393k / 393k | 1537 MiB, unchanged for 180 s |
+| guest wrote them, `hv_vm_unmap` before `MADV_FREE` | 0 / 0 | 1537 → 1 MiB in 165 s |
+
+Guest RAM is not wired. Pages stay referenced and modified while they're mapped in EPT, so pageout keeps them. Why exactly is in closed Hypervisor code and unverified.
+
+## The interposer (`interpose/`)
+
+`libvzunmap.dylib` applies that fix inside the VM service:
+- It learns guest RAM from `hv_vm_map` calls.
+- On `madvise(MADV_FREE_REUSABLE)` or `madvise(MADV_FREE)` over guest RAM (balloon inflate), it calls `hv_vm_unmap` for those pages, then `madvise(MADV_FREE)`.
+- On `madvise(MADV_FREE_REUSE)` (deflate), it maps the pages back with `hv_vm_map` before the call returns, so before the guest is told.
+- Other calls pass through. It logs to subsystem `io.soylent.vzunmap`.
+
+`install.sh` adds a weak load command for `/Library/Application Support/virtualization-madv-free/libvzunmap.dylib` to the service (`add_dylib.py`) and installs the library there. After that, `sudo interpose/update.sh` replaces the library without a reboot; VMs started afterwards load it. To turn it off, create `vzunmap.disable` in that folder or delete the library.
+
+Tested with `epttest balloon` (inflate in 1 MiB pieces, wait, deflate, guest writes again):
+
+| run | footprint after inflate | after deflate |
+|---|---|---|
+| without the library | 1537 MiB, unchanged | guest writes all pages |
+| with `DYLD_INSERT_LIBRARIES=libvzunmap.dylib` | 1538 → 2 MiB in 240 s | guest writes all pages |
+
+Not yet tested in a real VM.
+
 Full analysis: [docs/analysis.md](docs/analysis.md). Upstream discussion: [apple/containerization#1000](https://github.com/apple/containerization/pull/1000#issuecomment-7733265400).
 
 ## The patch
@@ -98,8 +129,8 @@ Patching invalidates Apple's signature. `install.sh` re-signs the binary ad hoc,
 1. Checks that SIP, authenticated root and AMFI are off, and that the boot-args are set.
 2. Mounts the system volume under the booted snapshot, read-write, at `/private/var/tmp/vz-madv-free-mnt`.
 3. Saves the original binary once per macOS build to `/Library/Application Support/virtualization-madv-free/<build>/`.
-4. Patches the binary and re-signs it ad hoc, with its original entitlements and hardened runtime.
-5. Installs it on the mounted volume and blesses a new boot snapshot with `bless --create-snapshot`.
+4. Patches the binary, adds the load command for `libvzunmap.dylib` and re-signs it ad hoc, with its original entitlements plus `com.apple.security.cs.disable-library-validation`, and hardened runtime.
+5. Builds and installs `libvzunmap.dylib`, installs the binary on the mounted volume and blesses a new boot snapshot with `bless --create-snapshot`.
 
 ## Verify
 
@@ -160,12 +191,17 @@ Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical
 
 ## Files
 
-- `patch.py`: the patcher.
+- `patch.py`: the `madvise` advice patcher.
+- `add_dylib.py`: adds a weak dylib load command to each slice.
+- `interpose/`: `vzunmap.c`, `build.sh`, `update.sh`.
 - `install.sh`, `uninstall.sh`: install and uninstall scripts.
-- `tools/memtest.c`, `tools/hv.entitlements`: the standalone test. Build it with:
+- `tools/memtest.c`, `tools/epttest.c`, `tools/hv.entitlements`: the standalone tests. Build them with:
   ```bash
   clang -framework Hypervisor tools/memtest.c -o memtest
-  codesign -s - --entitlements tools/hv.entitlements memtest
+  clang -framework Hypervisor tools/epttest.c -o epttest
+  codesign -s - --entitlements tools/hv.entitlements memtest epttest
+  interpose/build.sh libvzunmap.dylib
+  DYLD_INSERT_LIBRARIES=$PWD/libvzunmap.dylib ./epttest balloon 240
   ```
 - `docs/analysis.md`: disassembly, xnu source references and measurements.
 - `docs/apple-feedback.md`: the bug report text for Apple.
