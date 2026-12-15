@@ -5,7 +5,7 @@ A patch for Virtualization.framework so that inflating the virtio memory balloon
 > [!WARNING]
 > This modifies the macOS system volume. It needs System Integrity Protection (SIP), the sealed system volume and AMFI (Apple's code-signing enforcement) disabled, which removes core macOS security protections. Use it only on a machine you're prepared to weaken, and keep backups.
 >
-> **The install has not been tested yet**, on Intel or Apple Silicon (see Status).
+> **Tested on Intel:** the patched service runs VMs and the balloon now uses `MADV_FREE`. But so far the host footprint barely drops (see Status). Apple Silicon is untested.
 
 ## The problem
 
@@ -135,15 +135,28 @@ Remove the boot-args with `sudo nvram -d boot-args`. Turn FileVault back on if y
 ## Status and open questions
 
 **Verified:**
-- `patch.py` changes exactly one instruction per slice.
-- The re-signed binary passes `codesign -v` and keeps its entitlements.
-- Tested offline on a copy of the 25G342 binary.
+- `patch.py` changes exactly one instruction per slice. Tested offline on a copy of the 25G342 binary.
+- **The patch works on Intel** (Core i5-1038NG7, macOS 26.7.3) with SIP disabled and the binary ad-hoc signed:
+  - Virtualization.framework launches the patched service and VMs boot.
+  - Inflating the balloon now goes through `MADV_FREE`'s discard path: `vm.free_shared` rose 12 → 1043 on the first inflate and 1043 → 2814 on a second run. It counts calls per mapping, not pages.
+  - Deflating works: the guest reused 600 MiB afterwards without problems.
+
+**Measured effect on host memory** (1 GiB guest; the guest wrote 600 MiB, then the balloon target was set to 300 MiB):
+
+| condition | VM footprint |
+|---|---|
+| no memory pressure, 30 s after inflating | 862 MB, unchanged |
+| critical pressure (`memory_pressure -p 10`, level 4 for ~50 s) | 866 → 826 MB |
+| after deflating, guest reuses 600 MiB | 870 MB |
+
+Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical pressure. The pages are marked clean, but pageout doesn't free most of them. The cause is still being investigated.
+
+> [!CAUTION]
+> Don't reproduce the pressure test on a nearly full disk: swap growth during `memory_pressure` filled the disk (ENOSPC).
 
 **Not tested:**
-- **The install itself.** It hasn't run on any machine yet.
-- **Whether Virtualization.framework or launchd accept an ad-hoc-signed XPC service** with AMFI off.
 - **Apple Silicon**, entirely, including whether `-arm64e_preview_abi` is needed and sufficient.
-- **Guest stability after `MADV_FREE`.** The standalone test freed pages that were mapped into a Hypervisor.framework VM, and the host then read zeros. Whether the guest sees consistent memory after deflate needs a long-running guest test.
+- **Long-running guests** under repeated inflate and deflate.
 
 ## Files
 
