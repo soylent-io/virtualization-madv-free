@@ -4,10 +4,10 @@ Host: Intel Core i5-1038NG7, 16 GiB, macOS 26.7.3 (25G342). Evidence only; anyth
 
 ### Answer
 
-- **No, not with Virtualization.framework as shipped, and nothing outside it can change that.** The balloon takes memory from the guest, but the VM process's footprint doesn't drop.
-- **The first cause is one call in Virtualization.framework.** On inflate it runs `madvise(MADV_FREE_REUSABLE)` on guest RAM, which XNU skips for this kind of memory.
-- **Switching to `MADV_FREE` isn't enough.** In a standalone test it freed memory allocated like VZ guest RAM, but those pages were never touched by a guest. With the binary patched to use `MADV_FREE`, a real VM returned only ~40 MB of ~560 MiB ballooned, even under critical pressure (section 6). Guest RAM is not wired. Why pageout keeps the touched pages is unverified; the EPT mapping's referenced/modified bits are a candidate.
-- **Only Apple can fix it**, inside Virtualization.framework or xnu. Bug report draft: `apple-feedback.md`.
+- **Not with Virtualization.framework as shipped.** The balloon takes memory from the guest, but macOS never gets it back, even under memory pressure.
+- **Cause 1: a no-op `madvise`.** On inflate VZ runs `madvise(MADV_FREE_REUSABLE)` on guest RAM, which XNU skips for this kind of memory (section 2).
+- **Cause 2: the EPT mapping.** With `MADV_FREE` instead, pages the guest has written stay referenced and modified while mapped into the guest, so pageout keeps them (section 6). Guest RAM is not wired. Why the EPT mapping holds them is in closed Hypervisor code and **unverified**.
+- **Fix, verified on Intel:** unmap ballooned pages from the guest (`hv_vm_unmap`), then `MADV_FREE`; map them back on deflate. Done by an injected library, macOS reclaimed all ballooned memory under pressure (section 7). Properly it belongs in Virtualization.framework (section 8). Bug report draft: `apple-feedback.md`.
 
 ### 1. How VZ allocates guest RAM
 
@@ -55,14 +55,53 @@ Standalone program `tools/memtest.c`. It allocates 256 MiB exactly like VZ, opti
 - **Public API:** only `VZVirtioTraditionalMemoryBalloonDevice.targetVirtualMachineMemorySize` (SDK headers). There's no discard mode, no free page reporting, and no other control.
 - **Guest side:** the balloon offers only `MUST_TELL_HOST` (bit 0) and `DEFLATE_ON_OOM` (bit 2), not `REPORTING` (bit 5), read from the guest's virtio device `features` file in the earlier session. Whatever the guest does, the host-side `madvise` is what decides.
 - **Another process calling `madvise` for VZ:** that needs the VM process's task port. `task_for_pid` fails for an unentitled process, even on its own shell's pid; tested against `cfprefsd` and the test's parent shell.
-- **Host memory pressure:** compression keeps the pages counted (source above). Whether macOS swaps them out under real pressure, lowering footprint, is **unverified**. I didn't create system-wide pressure on the user's machine.
-- **Restarting the VM with less memory:** the only reliable way to shrink an idle container's host footprint.
+- **Host memory pressure:** without a fix, it doesn't help: under critical pressure a real VM returned only ~40 MB of ~560 MiB ballooned (section 6).
+- **Restarting the VM with less memory:** the only way to shrink an idle container's host footprint without modifying the system.
+- **Code injected into the VM process:** works (section 7), but needs SIP, authenticated root and AMFI disabled.
 
 ### 5. What only Apple can change
 
-Virtualization.framework needs a balloon discard that actually frees pages the guest has touched, and drops them from the process footprint.
-- `MADV_FREE_REUSABLE` is skipped for ledger-tagged guest RAM.
-- `MADV_FREE` was tested and is not sufficient (section 6).
-- Whether not ledger-tagging guest RAM, or changing `vm_map_reusable_pages`, would be enough is **unverified**. The pages touched through EPT may hit the same pageout behavior.
+See section 8 for the fix in Virtualization.framework. Free page reporting (`VIRTIO_BALLOON_F_REPORTING`) would need the same working discard.
 
-Free page reporting (`VIRTIO_BALLOON_F_REPORTING`) would need the same working discard.
+### 6. The EPT mapping keeps guest-written pages
+
+**`MADV_FREE` alone, real VM** (the shipping binary patched to call `MADV_FREE` on inflate; 1 GiB guest wrote 600 MiB, target 300 MiB): inflate took the discard path (`vm.free_shared` rose), but the footprint stayed at 862 MB without pressure and fell only 866 → 826 MB under critical pressure (`memory_pressure -p 10`).
+
+**Not wired:** a 2 GiB guest writing 1800 MiB grew the footprint by 1.8 GB while system wired pages didn't grow.
+
+**`tools/epttest.c`:** 2 GiB allocated like VZ, mapped with `hv_vm_map`; a minimal 32-bit guest writes 1.5 GiB through EPT; then `MADV_FREE`. No memory pressure, `mincore()` counts:
+
+| case | referenced / modified pages | footprint |
+|---|---|---|
+| host wrote the pages | 0 / 0 | freed |
+| guest wrote them, still mapped in EPT | 393k / 393k | 1537 MiB, unchanged for 180 s |
+| guest wrote them, `hv_vm_unmap` before `MADV_FREE` | 0 / 0 | 1537 → 1 MiB in 165 s |
+
+From the xnu source, `MADV_FREE` clears the modified bit through every mapping (`pmap_x86_common.c` `phys_attribute_clear`), and pageout re-reads referenced/modified from all mappings before freeing (`vm_pageout.c`). What keeps them set for EPT-mapped pages is in the closed Hypervisor kext: **unverified**.
+
+### 7. Fix by interposition (`interpose/vzunmap.c`)
+
+`libvzunmap.dylib`, loaded into the VM service through a weak load command: on `madvise(MADV_FREE_REUSABLE)` over guest RAM it calls `hv_vm_unmap` for those pages, then `madvise(MADV_FREE)`; on `madvise(MADV_FREE_REUSE)` it maps them back with `hv_vm_map`.
+
+Real VM (2 GiB container, guest wrote 1500 MiB, `container update --memory 300M`): 447,488 pages unmapped, every `MADV_FREE` succeeded. Then a process filled free memory plus extra with incompressible data for 30 s:
+
+| pressure | VM footprint after 5 s | swap used |
+|---|---|---|
+| none | 1812 MB | 0 |
+| free + 1.5 GiB | 873 MB | 0 |
+| free + 3 GiB | 314 MB (309 MB after boot) | 2.25 MB |
+
+Deflate worked; the guest wrote 1.5 GiB again. Without pressure nothing is reclaimed: `vm.vm_page_free_target` is 4000 pages here.
+
+Measurement pitfalls:
+- `vmmap`'s DIRTY column still shows the pages after `MADV_FREE` cleaned them (in `epttest`, `mach_memory_entry_get_page_counts` reports dirty 1 while `vmmap` shows 1.5 GiB dirty).
+- Inside the VM service, `mincore()` reports the ballooned pages not resident, and `mach_memory_entry_get_page_counts` returns `KERN_DENIED`.
+- Pressure must use incompressible data: touching one byte per page is absorbed by the compressor.
+
+### 8. The fix in Virtualization.framework
+
+1. **Inflate:** remove the inflated guest-physical ranges from the guest's memory map (`hv_vm_unmap` or its internal equivalent), then discard the host pages with `MADV_FREE`. `MADV_FREE_REUSABLE`, `MADV_DONTNEED` and `MADV_ZERO` don't work on this memory. On Apple Silicon only whole 16 KiB host pages can be unmapped, so 4 KiB balloon pages need coalescing.
+2. **Deflate:** map the ranges back before completing the deflate request. The device offers `VIRTIO_BALLOON_F_MUST_TELL_HOST`, so the guest waits for that before reusing the pages.
+3. **Guest touches an inflated page:** handle the fault by mapping the page back, instead of treating it as an MMIO access.
+
+`MADV_FREE` is lazy: the pages count in the footprint until macOS needs memory. Returning them immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.
