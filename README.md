@@ -72,6 +72,15 @@ Without the library, under critical pressure the same VM returned only about 40 
 
 Don't judge this by `vmmap`: its DIRTY column still shows the pages after `MADV_FREE` cleaned them (checked in `epttest`, where the memory entry reports them clean). `mincore()` inside the service reports them not resident, and `mach_memory_entry_get_page_counts` is denied there (`KERN_DENIED`).
 
+## The proper fix in Virtualization.framework
+
+What the library does, done properly in the balloon device:
+1. **Inflate:** remove the inflated guest-physical ranges from the guest's memory map (`hv_vm_unmap` or its internal equivalent), then discard the host pages with a call that works on this memory. `MADV_FREE` works; `MADV_FREE_REUSABLE`, `MADV_DONTNEED` and `MADV_ZERO` don't. On Apple Silicon only whole 16 KiB host pages can be unmapped, so 4 KiB balloon pages need coalescing.
+2. **Deflate:** map the ranges back before completing the deflate request. Linux waits for that before reusing the pages.
+3. **Guest touches an inflated page:** handle the fault by mapping the page back, instead of treating it as an MMIO access. Linux doesn't touch inflated pages, but other guests might.
+
+`MADV_FREE` is lazy: the pages count in the VM's footprint until macOS needs memory. Returning them immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.
+
 Full analysis: [docs/analysis.md](docs/analysis.md). Upstream discussion: [apple/containerization#1000](https://github.com/apple/containerization/pull/1000#issuecomment-7733265400).
 
 ## The patch
