@@ -57,7 +57,15 @@ Tested with `epttest balloon` (inflate in 1 MiB pieces, wait, deflate, guest wri
 **Real VM** (Intel, macOS 26.7.3, 2 GiB container; the guest wrote 1500 MiB, then `container update --memory 300M`):
 - The library unmapped all 447,488 ballooned pages (1.7 GiB); every `MADV_FREE` succeeded.
 - No memory pressure: the footprint stays at about 1815 MB. `MADV_FREE` pages are freed only when the kernel needs memory.
-- Short pressure (a process touched free memory + 1.5 GiB for 20 s): the VM footprint fell 1819 → 1326 MB as the kernel reclaimed the ballooned pages as clean pages (`vm.pageout_inactive_clean` +154k). Nothing was swapped.
+- Memory pressure from a process that filled free memory plus extra with incompressible data for 30 s:
+
+  | pressure | VM footprint after 5 s | swap used |
+  |---|---|---|
+  | none | 1812 MB | 0 |
+  | free + 1.5 GiB | 873 MB | 0 |
+  | free + 3 GiB | 314 MB (the VM used 309 MB after boot) | 2.25 MB |
+
+  The kernel reclaimed the ballooned pages as clean pages first; nothing of the VM was swapped.
 - Deflating mapped the pages back; the guest wrote 1.5 GiB again without errors.
 
 Without the library, under critical pressure the same VM returned only about 40 MB (see Status).
