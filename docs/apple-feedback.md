@@ -61,7 +61,7 @@ Measured on a MacBook Pro (Intel Core i5-1038NG7, 16 GiB), macOS 26.7.3 (25G342)
 
 In the balloon device:
 1. **Inflate:** remove the inflated guest-physical ranges from the guest's memory map, then discard the host pages with a call that works on this memory (`MADV_FREE` does; `MADV_FREE_REUSABLE`, `MADV_DONTNEED` and `MADV_ZERO` don't). On Apple Silicon only whole 16 KiB host pages can be unmapped, so 4 KiB balloon pages need coalescing.
-2. **Deflate:** map the ranges back before completing the deflate request.
+2. **Deflate:** map the ranges back before completing the deflate request. Linux's driver waits for the host to complete it before releasing the pages (`leak_balloon()` → `tell_host()` blocks until the buffer is used; required with `VIRTIO_BALLOON_F_MUST_TELL_HOST`, which VZ offers). Balloon page migration deflates the same way.
 3. **Guest touches an inflated page:** map it back instead of treating the access as an MMIO error.
 
 `MADV_FREE` is lazy, so the footprint drops only when macOS needs memory. Returning pages immediately would need an immediate discard for ledger-tagged memory, for example `vm_map_reusable_pages()` handling `use_pmap = FALSE` entries.
