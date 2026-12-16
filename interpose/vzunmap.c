@@ -7,6 +7,9 @@
 // Guest RAM is learned from hv_vm_map calls. Other madvise calls pass through.
 // Disabled when /Library/Application Support/virtualization-madv-free/vzunmap.disable exists.
 #include <mach/kern_return.h>
+#include <dispatch/dispatch.h>
+#include <stdatomic.h>
+#include <errno.h>
 #include <os/lock.h>
 #include <os/log.h>
 #include <stdint.h>
@@ -123,14 +126,39 @@ static int balloon(uintptr_t a, size_t len, int free) {
     }
     uint64_t u = n_unmap, m = n_map, g = pg_unmapped;
     os_unfair_lock_unlock(&L);
-    if (hit && ((u + m) % 1024 == 1)) os_log(lg, "unmaps %llu maps %llu pages unmapped %llu", u, m, g);
+    if (hit && ((u + m) % 4096 == 1)) os_log(lg, "unmaps %llu maps %llu pages unmapped %llu", u, m, g);
     return hit;
+}
+
+// Logged when an inflate starts and 60 s later.
+static _Atomic uint64_t d_calls, d_err, d_pages;
+static _Atomic int d_pending;
+
+static void report(const char *when) {
+    os_log(lg, "%{public}s: MADV_FREE calls %llu errors %llu pages %llu, unmapped now %llu", when,
+           (uint64_t)d_calls, (uint64_t)d_err, (uint64_t)d_pages, pg_unmapped);
+}
+
+static int free_range(void *addr, size_t len) {
+    int ret = madvise(addr, len, MADV_FREE), e = errno;
+    d_calls++; d_pages += len / PG;
+    if (ret) d_err++;
+    int zero = 0;
+    if (atomic_compare_exchange_strong(&d_pending, &zero, 1)) {
+        report("inflate starts");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+            report("+60 s");
+            d_pending = 0;
+        });
+    }
+    errno = e;
+    return ret;
 }
 
 static int my_madvise(void *addr, size_t len, int advice) {
     if (!off) {
         if ((advice == MADV_FREE_REUSABLE || advice == MADV_FREE) && balloon((uintptr_t)addr, len, 1))
-            return madvise(addr, len, MADV_FREE);
+            return free_range(addr, len);
         if (advice == MADV_FREE_REUSE) balloon((uintptr_t)addr, len, 0);
     }
     return madvise(addr, len, advice);

@@ -1,11 +1,11 @@
 # virtualization-madv-free
 
-An experimental patch for Virtualization.framework that makes the virtio memory balloon release inflated pages with `MADV_FREE` instead of `MADV_FREE_REUSABLE`. It tests whether that returns ballooned memory to macOS. **Result so far: it doesn't**, for pages the guest has written.
+An experimental patch for Virtualization.framework that lets macOS reclaim memory taken by the virtio memory balloon. A small library loaded into the VM service removes ballooned pages from the guest's memory map and frees them with `MADV_FREE`. **Result on Intel: the ballooned pages become reclaimable**; macOS takes them back when it needs memory. The VM's footprint stays until then.
 
 > [!WARNING]
 > This modifies the macOS system volume. It needs System Integrity Protection (SIP), the sealed system volume and AMFI (Apple's code-signing enforcement) disabled, which removes core macOS security protections. Use it only on a machine you're prepared to weaken, and keep backups.
 >
-> **Tested on Intel:** the patched service runs and the balloon now calls `MADV_FREE`, but it doesn't yet return memory to the host: the footprint barely drops (see Status). Apple Silicon is untested.
+> **Tested on Intel** (see Status). Apple Silicon is untested.
 
 ## The problem
 
@@ -54,7 +54,15 @@ Tested with `epttest balloon` (inflate in 1 MiB pieces, wait, deflate, guest wri
 | without the library | 1537 MiB, unchanged | guest writes all pages |
 | with `DYLD_INSERT_LIBRARIES=libvzunmap.dylib` | 1538 → 2 MiB in 240 s | guest writes all pages |
 
-Not yet tested in a real VM.
+**Real VM** (Intel, macOS 26.7.3, 2 GiB container; the guest wrote 1500 MiB, then `container update --memory 300M`):
+- The library unmapped all 447,488 ballooned pages (1.7 GiB); every `MADV_FREE` succeeded.
+- No memory pressure: the footprint stays at about 1815 MB. `MADV_FREE` pages are freed only when the kernel needs memory.
+- Short pressure (a process touched free memory + 1.5 GiB for 20 s): the VM footprint fell 1819 → 1326 MB as the kernel reclaimed the ballooned pages as clean pages (`vm.pageout_inactive_clean` +154k). Nothing was swapped.
+- Deflating mapped the pages back; the guest wrote 1.5 GiB again without errors.
+
+Without the library, under critical pressure the same VM returned only about 40 MB (see Status).
+
+Don't judge this by `vmmap`: its DIRTY column still shows the pages after `MADV_FREE` cleaned them (checked in `epttest`, where the memory entry reports them clean). `mincore()` inside the service reports them not resident, and `mach_memory_entry_get_page_counts` is denied there (`KERN_DENIED`).
 
 Full analysis: [docs/analysis.md](docs/analysis.md). Upstream discussion: [apple/containerization#1000](https://github.com/apple/containerization/pull/1000#issuecomment-7733265400).
 
@@ -175,12 +183,12 @@ Remove the boot-args with `sudo nvram -d boot-args`. Turn FileVault back on if y
 
 **Verified:**
 - `patch.py` changes exactly one instruction per slice. Tested offline on a copy of the 25G342 binary.
-- **The patch runs on Intel, but doesn't yet return memory** (Core i5-1038NG7, macOS 26.7.3, SIP disabled, binary ad-hoc signed):
+- **The `madvise` patch alone (`patch.py`, no library) runs on Intel but doesn't return memory** (Core i5-1038NG7, macOS 26.7.3, SIP disabled, binary ad-hoc signed):
   - Virtualization.framework launches the patched service and VMs boot.
   - Inflating the balloon now goes through `MADV_FREE`'s discard path: `vm.free_shared` rose 12 → 1043 on the first inflate and 1043 → 2814 on a second run. It counts calls per mapping, not pages.
   - Deflating works: the guest reused 600 MiB afterwards without problems.
 
-**Measured effect on host memory** (1 GiB guest; the guest wrote 600 MiB, then the balloon target was set to 300 MiB):
+**Measured effect of the `madvise` patch alone** (1 GiB guest; the guest wrote 600 MiB, then the balloon target was set to 300 MiB):
 
 | condition | VM footprint |
 |---|---|
@@ -188,7 +196,7 @@ Remove the boot-args with `sudo nvram -d boot-args`. Turn FileVault back on if y
 | critical pressure (`memory_pressure -p 10`, level 4 for ~50 s) | 866 → 826 MB |
 | after deflating, guest reuses 600 MiB | 870 MB |
 
-Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical pressure. The pages are marked clean, but pageout doesn't free most of them. The cause is still being investigated.
+Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical pressure: the pages stay referenced and modified while mapped in EPT. The interposer fixes that (see above).
 
 > [!CAUTION]
 > Don't reproduce the pressure test on a nearly full disk: swap growth during `memory_pressure` filled the disk (ENOSPC).
@@ -196,6 +204,7 @@ Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical
 **Not tested:**
 - **Apple Silicon**, entirely, including whether `-arm64e_preview_abi` is needed and sufficient.
 - **Long-running guests** under repeated inflate and deflate.
+- **Guest kernels other than Linux.** The library relies on the guest telling the host before it reuses ballooned pages, as Linux does; a guest that touches an unmapped page would likely crash the VM.
 
 ## Files
 
