@@ -64,7 +64,7 @@ In the balloon device:
 2. **Deflate:** map the ranges back before completing the deflate request. Linux's driver waits for the host to complete it before releasing the pages (`leak_balloon()` → `tell_host()` blocks until the buffer is used; required with `VIRTIO_BALLOON_F_MUST_TELL_HOST`, which VZ offers). Balloon page migration deflates the same way.
 3. **Guest touches an inflated page:** map it back instead of treating the access as an MMIO error.
 
-`MADV_FREE` is lazy, so the footprint drops only when macOS needs memory. Returning pages immediately would need an immediate discard for ledger-tagged memory, for example `vm_map_reusable_pages()` handling `use_pmap = FALSE` entries.
+`MADV_FREE` is lazy, so the footprint drops only when macOS needs memory. The interposer frees fully ballooned 128 MiB chunks at once by mapping a fresh memory entry over them (real VM: 1799 → 520 MB within 2 s). Returning every page immediately would need an immediate discard for ledger-tagged memory, for example `vm_map_reusable_pages()` handling `use_pmap = FALSE` entries.
 
 ## Related request
 

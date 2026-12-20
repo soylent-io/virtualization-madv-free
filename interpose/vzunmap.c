@@ -4,9 +4,12 @@
 // them back when the balloon deflates.
 //   madvise(MADV_FREE_REUSABLE | MADV_FREE) on guest RAM -> hv_vm_unmap + madvise(MADV_FREE)
 //   madvise(MADV_FREE_REUSE) on guest RAM               -> hv_vm_map (unmapped pages only)
-// Guest RAM is learned from hv_vm_map calls. Other madvise calls pass through.
+// MADV_FREE is lazy. A guest RAM chunk (one VZ memory entry, 128 MiB) whose pages are all
+// ballooned is replaced at once with a fresh entry, which frees the old one immediately.
+// Guest RAM is learned from hv_vm_map calls, chunks from mach_vm_map. Other calls pass through.
 // Disabled when /Library/Application Support/virtualization-madv-free/vzunmap.disable exists.
-#include <mach/kern_return.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
 #include <errno.h>
@@ -40,6 +43,12 @@ static os_log_t lg;
 static int off;
 static uint64_t n_unmap, n_map, pg_unmapped;
 
+#define MAXC 1024
+#define GUEST_TAG 240
+static struct { uintptr_t va; uint64_t size; } C[MAXC]; // guest RAM chunks
+static int nc;
+static uint64_t n_replaced;
+
 __attribute__((constructor)) static void init(void) {
     PG = (uint64_t)getpagesize();
     lg = os_log_create("io.soylent.vzunmap", "balloon");
@@ -67,6 +76,49 @@ static hv_return_t my_hv_vm_map(void *uva, uint64_t gpa, size_t size, hv_flags_t
     }
     os_unfair_lock_unlock(&L);
     return ret;
+}
+
+static kern_return_t my_mach_vm_map(vm_map_t map, mach_vm_address_t *addr, mach_vm_size_t size, mach_vm_offset_t mask,
+                                    int flags, mem_entry_name_port_t obj, memory_object_offset_t off_, boolean_t copy,
+                                    vm_prot_t cur, vm_prot_t max, vm_inherit_t inh) {
+    kern_return_t kr = mach_vm_map(map, addr, size, mask, flags, obj, off_, copy, cur, max, inh);
+    if (kr || off || map != mach_task_self() || obj == MACH_PORT_NULL || copy) return kr;
+    int tag;
+    VM_GET_FLAGS_ALIAS(flags, tag);
+    if (tag != GUEST_TAG || size % PG) return kr;
+    os_unfair_lock_lock(&L);
+    if (nc < MAXC) { C[nc].va = (uintptr_t)*addr; C[nc].size = size; nc++; }
+    os_unfair_lock_unlock(&L);
+    return kr;
+}
+
+// With L held: replace every chunk in [a, a+len) whose pages are all unmapped with a fresh
+// memory entry. The old entry loses its last mapping and is freed.
+static void replace_ballooned_chunks(uintptr_t a, size_t len) {
+    for (int c = 0; c < nc; c++) {
+        uintptr_t cv = C[c].va, ce = cv + C[c].size;
+        if (ce <= a || a + len <= cv) continue;
+        for (int i = 0; i < nr; i++) {
+            region_t *r = &R[i];
+            if (cv < r->uva || ce > r->uva + r->size) continue;
+            uint64_t p = (cv - r->uva) / PG, end = (ce - r->uva) / PG;
+            while (p < end && gone(r, p)) p++;
+            if (p < end) break; // part of the chunk is still guest memory
+            memory_object_size_t sz = C[c].size;
+            mach_port_t port;
+            kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &sz, 0,
+                MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | VM_PROT_ALL, &port, MACH_PORT_NULL);
+            if (!kr) {
+                mach_vm_address_t x = cv;
+                kr = mach_vm_map(mach_task_self(), &x, C[c].size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE |
+                    VM_MAKE_TAG(GUEST_TAG), port, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, VM_INHERIT_NONE);
+                mach_port_deallocate(mach_task_self(), port);
+            }
+            if (kr) os_log_error(lg, "replacing chunk 0x%lx -> 0x%x", cv, kr);
+            else if (++n_replaced % 16 == 1) os_log(lg, "chunks replaced %llu", n_replaced);
+            break;
+        }
+    }
 }
 
 static hv_return_t my_hv_vm_unmap(uint64_t gpa, size_t size) {
@@ -135,12 +187,15 @@ static _Atomic uint64_t d_calls, d_err, d_pages;
 static _Atomic int d_pending;
 
 static void report(const char *when) {
-    os_log(lg, "%{public}s: MADV_FREE calls %llu errors %llu pages %llu, unmapped now %llu", when,
-           (uint64_t)d_calls, (uint64_t)d_err, (uint64_t)d_pages, pg_unmapped);
+    os_log(lg, "%{public}s: MADV_FREE calls %llu errors %llu pages %llu, unmapped now %llu, chunks replaced %llu",
+           when, (uint64_t)d_calls, (uint64_t)d_err, (uint64_t)d_pages, pg_unmapped, n_replaced);
 }
 
 static int free_range(void *addr, size_t len) {
     int ret = madvise(addr, len, MADV_FREE), e = errno;
+    os_unfair_lock_lock(&L);
+    replace_ballooned_chunks((uintptr_t)addr, len);
+    os_unfair_lock_unlock(&L);
     d_calls++; d_pages += len / PG;
     if (ret) d_err++;
     int zero = 0;
@@ -171,3 +226,4 @@ INTERPOSE(hv_vm_map)
 INTERPOSE(hv_vm_unmap)
 INTERPOSE(hv_vm_protect)
 INTERPOSE(madvise)
+INTERPOSE(mach_vm_map)

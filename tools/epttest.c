@@ -7,7 +7,11 @@
 //   balloon      guest writes them, then the host calls madvise like the VZ balloon does:
 //                MADV_FREE_REUSABLE in 1 MiB pieces, waits, MADV_FREE_REUSE, and the guest
 //                writes again. Run with DYLD_INSERT_LIBRARIES=libvzunmap.dylib to test it.
-// usage: epttest host|guest|guest-unmap|balloon [seconds]
+//   overwrite    guest writes them, then per 1 MiB piece: hv_vm_unmap and mach_vm_map of fresh
+//                anonymous memory over it (VM_FLAGS_OVERWRITE); later hv_vm_map back, guest writes again.
+//                PART=2 overwrites every other piece only; TAGGED=1 uses ledger-tagged memory entries.
+// VZALLOC=1 allocates like VZ: 128 MiB memory entries mapped over a reservation, ports released.
+// usage: epttest host|guest|guest-unmap|balloon|overwrite [seconds]
 #include <Hypervisor/hv.h>
 #include <Hypervisor/hv_vmx.h>
 #include <Hypervisor/hv_arch_vmx.h>
@@ -24,6 +28,8 @@
 #define CODE 0x1000ull
 #define DATA (1ull << 20)
 #define DLEN (1536ull << 20)
+#define CHUNK (128ull << 20)
+#define PIECE (1ull << 20)
 
 static uint64_t fp(void) {
     task_vm_info_data_t i; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
@@ -128,21 +134,34 @@ static void guest_write(char *mem) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s host|guest|guest-unmap|balloon [seconds]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: %s host|guest|guest-unmap|balloon|overwrite [seconds]\n", argv[0]); return 2; }
     int secs = argc > 2 ? atoi(argv[2]) : 120;
-    memory_object_size_t size = MEM; mach_port_t port;
-    if (mach_make_memory_entry_64(mach_task_self(), &size, 0,
-            MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | VM_PROT_ALL, &port, MACH_PORT_NULL)) return 1;
     mach_vm_address_t a = 0;
-    if (mach_vm_map(mach_task_self(), &a, MEM, 0, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(240), port, 0, FALSE,
-                    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, VM_INHERIT_NONE)) return 1;
+    if (getenv("VZALLOC")) {
+        if (mach_vm_allocate(mach_task_self(), &a, MEM, VM_FLAGS_ANYWHERE)) return 1;
+        for (uint64_t off = 0; off < MEM; off += CHUNK) {
+            memory_object_size_t size = CHUNK; mach_port_t port;
+            if (mach_make_memory_entry_64(mach_task_self(), &size, 0,
+                    MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | VM_PROT_ALL, &port, MACH_PORT_NULL)) return 1;
+            mach_vm_address_t c = a + off;
+            if (mach_vm_map(mach_task_self(), &c, CHUNK, 0, VM_FLAGS_OVERWRITE | VM_MAKE_TAG(240), port, 0, FALSE,
+                            VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, VM_INHERIT_NONE)) return 1;
+            mach_port_deallocate(mach_task_self(), port);
+        }
+    } else {
+        memory_object_size_t size = MEM; mach_port_t port;
+        if (mach_make_memory_entry_64(mach_task_self(), &size, 0,
+                MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | VM_PROT_ALL, &port, MACH_PORT_NULL)) return 1;
+        if (mach_vm_map(mach_task_self(), &a, MEM, 0, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(240), port, 0, FALSE,
+                        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, VM_INHERIT_NONE)) return 1;
+    }
     char *mem = (char *)a, *data = mem + DATA;
     CHK(hv_vm_create(HV_VM_DEFAULT));
     CHK(hv_vm_map(mem, 0, MEM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
 
     state("mapped", data);
     long w0 = wired_avg();
-    int guest = !strncmp(argv[1], "guest", 5) || !strcmp(argv[1], "balloon");
+    int guest = !strncmp(argv[1], "guest", 5) || !strcmp(argv[1], "balloon") || !strcmp(argv[1], "overwrite");
     if (guest) guest_write(mem); else memset(data, 0x5a, DLEN);
     long w1 = wired_avg();
     printf("system wired pages: %ld -> %ld (delta %+ld pages = %+ld MiB; data is %llu pages)\n",
@@ -166,6 +185,36 @@ int main(int argc, char **argv) {
         size_t bad = 0;
         for (uint64_t o = 0; o < DLEN; o += 4096) bad += *(uint32_t *)(data + o) != 0x5a5a5a5a;
         printf("pages not written by the guest after REUSE: %zu\n", bad);
+        state("guest wrote again", data);
+        return bad != 0;
+    }
+    if (!strcmp(argv[1], "overwrite")) {
+        int part = getenv("PART") ? atoi(getenv("PART")) : 1;
+        uint64_t n = 0;
+        for (uint64_t o = 0; o < DLEN; o += PIECE * part, n++) {
+            CHK(hv_vm_unmap(DATA + o, PIECE));
+            mach_vm_address_t x = (mach_vm_address_t)(data + o);
+            mach_port_t np = MACH_PORT_NULL;
+            if (getenv("TAGGED")) { // replacement allocated like VZ guest RAM
+                memory_object_size_t ps = PIECE;
+                if (mach_make_memory_entry_64(mach_task_self(), &ps, 0,
+                        MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | VM_PROT_ALL, &np, MACH_PORT_NULL)) return 1;
+            }
+            kern_return_t kr = mach_vm_map(mach_task_self(), &x, PIECE, 0,
+                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE | VM_MAKE_TAG(240), np, 0, FALSE,
+                VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, VM_INHERIT_NONE);
+            if (np) mach_port_deallocate(mach_task_self(), np);
+            if (kr) { printf("mach_vm_map overwrite -> 0x%x\n", kr); return 1; }
+        }
+        printf("overwrote %llu MiB of %llu MiB written\n", n * PIECE >> 20, DLEN >> 20);
+        state("after overwrite", data);
+        for (int t = 0; t < secs; t += 5) { sleep(5); char l[32]; snprintf(l, sizeof l, "+%d s", t + 5); state(l, data); }
+        for (uint64_t o = 0; o < DLEN; o += PIECE * part)
+            CHK(hv_vm_map(data + o, DATA + o, PIECE, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+        guest_write(mem);
+        size_t bad = 0;
+        for (uint64_t o = 0; o < DLEN; o += 4096) bad += *(uint32_t *)(data + o) != 0x5a5a5a5a;
+        printf("pages not written by the guest after re-map: %zu\n", bad);
         state("guest wrote again", data);
         return bad != 0;
     }

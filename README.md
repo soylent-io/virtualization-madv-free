@@ -1,6 +1,6 @@
 # virtualization-madv-free
 
-An experimental patch for Virtualization.framework that lets macOS reclaim memory taken by the virtio memory balloon. A small library loaded into the VM service removes ballooned pages from the guest's memory map and frees them with `MADV_FREE`. **Result on Intel: the ballooned pages become reclaimable**; macOS takes them back when it needs memory. The VM's footprint stays until then.
+An experimental patch for Virtualization.framework that lets macOS reclaim memory taken by the virtio memory balloon. A small library loaded into the VM service removes ballooned pages from the guest's memory map and frees them with `MADV_FREE`. **Result on Intel:** every 128 MiB chunk of guest RAM that is entirely ballooned is freed at once; the rest of the ballooned pages become reclaimable, and macOS takes them back when it needs memory.
 
 > [!WARNING]
 > This modifies the macOS system volume. It needs System Integrity Protection (SIP), the sealed system volume and AMFI (Apple's code-signing enforcement) disabled, which removes core macOS security protections. Use it only on a machine you're prepared to weaken, and keep backups.
@@ -43,7 +43,20 @@ Guest RAM is not wired. Pages stay referenced and modified while they're mapped 
 - It learns guest RAM from `hv_vm_map` calls.
 - On `madvise(MADV_FREE_REUSABLE)` or `madvise(MADV_FREE)` over guest RAM (balloon inflate), it calls `hv_vm_unmap` for those pages, then `madvise(MADV_FREE)`.
 - On `madvise(MADV_FREE_REUSE)` (deflate), it maps the pages back with `hv_vm_map` before the call returns, so before the guest is told.
+- When every page of a guest RAM chunk is ballooned, it replaces the chunk with a fresh one (see below), which frees the chunk's memory at once.
 - Other calls pass through. It logs to subsystem `io.soylent.vzunmap`.
+
+### Freeing whole chunks immediately
+
+VZ allocates guest RAM in 128 MiB chunks: each is a memory entry (`mach_make_memory_entry_64` with `MAP_MEM_LEDGER_TAGGED`) mapped at a fixed address with tag 240, and VZ releases the entry's port. The mapping then holds the only reference to the chunk's memory object. The library records these chunks from `mach_vm_map`. Once every page of a chunk is unmapped from the guest, it creates a fresh ledger-tagged entry and maps it over the chunk with `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`. That drops the last reference to the old object, so the kernel frees all its pages immediately. The new chunk has no pages until the guest touches them after deflate.
+
+Checked with `epttest` (`VZALLOC=1` allocates like VZ):
+- Overwriting whole chunks: footprint 1537 → 129 MiB at once (chunk 0 also holds the test code, so it stays).
+- Overwriting half of each chunk (`PART=2`): footprint stays 1537 MiB. Part of an object can't be freed this way; `mach_vm_purgable_control` and `mach_memory_entry_purgable_control` return `KERN_INVALID_ARGUMENT`, and memory entries offer no page or range operations to user space.
+- The replacement must be ledger-tagged: with anonymous memory, a guest rewrite of 1536 MiB added 3072 MiB to the footprint (counted twice); ledger-tagged added 1536 MiB.
+- Guest writes through `hv_vm_map` of the new chunk work; VZ's own accesses to the old address see zero-filled memory, which is safe because no device data lives in a fully ballooned chunk.
+
+Partly ballooned chunks still rely on lazy `MADV_FREE`.
 
 `install.sh` no longer applies the `madvise` patch: the library handles the original `MADV_FREE_REUSABLE` call. `patch.py` stays for reference. `install.sh` adds a weak load command for `/Library/Application Support/virtualization-madv-free/libvzunmap.dylib` to the service (`add_dylib.py`) and installs the library there. After that, `sudo ./update.sh` replaces the library without a reboot; VMs started afterwards load it. To turn it off, create `vzunmap.disable` in that folder or delete the library.
 
@@ -53,11 +66,13 @@ Tested with `epttest balloon` (inflate in 1 MiB pieces, wait, deflate, guest wri
 |---|---|---|
 | without the library | 1537 MiB, unchanged | guest writes all pages |
 | with `DYLD_INSERT_LIBRARIES=libvzunmap.dylib` | 1538 → 2 MiB in 240 s | guest writes all pages |
+| same, `VZALLOC=1` (chunk replacement) | 1538 → 130 MiB at once | guest writes all pages; footprint 1538 MiB |
 
 **Real VM** (Intel, macOS 26.7.3, 2 GiB container; the guest wrote 1500 MiB, then `container update --memory 300M`):
 - The library unmapped all 447,488 ballooned pages (1.7 GiB); every `MADV_FREE` succeeded.
-- No memory pressure: the footprint stays at about 1815 MB. `MADV_FREE` pages are freed only when the kernel needs memory.
-- Memory pressure from a process that filled free memory plus extra with incompressible data for 30 s:
+- With chunk replacement, no memory pressure: footprint 1799 MB → 520 MB within 2 s, steady through 70 s. 11 of 17 chunks (1408 MiB) were replaced. After deflate the guest wrote 1.5 GiB again: 1835 MB.
+- Without chunk replacement (previous build), no memory pressure: the footprint stays at about 1815 MB. `MADV_FREE` pages are freed only when the kernel needs memory.
+- Memory pressure, previous build from a process that filled free memory plus extra with incompressible data for 30 s:
 
   | pressure | VM footprint after 5 s | swap used |
   |---|---|---|
@@ -79,7 +94,7 @@ What the library does, done properly in the balloon device:
 2. **Deflate:** map the ranges back before completing the deflate request. Linux's driver waits for the host to complete it before releasing the pages (`leak_balloon()` → `tell_host()` blocks until the buffer is used; required with `VIRTIO_BALLOON_F_MUST_TELL_HOST`, which VZ offers). Balloon page migration deflates the same way.
 3. **Guest touches an inflated page:** handle the fault by mapping the page back, instead of treating it as an MMIO access. Linux doesn't touch inflated pages, but other guests might.
 
-`MADV_FREE` is lazy: the pages count in the VM's footprint until macOS needs memory. Returning them immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.
+`MADV_FREE` is lazy: the pages count in the VM's footprint until macOS needs memory. The library frees fully ballooned 128 MiB chunks at once by replacing them; VZ could do the same, or use smaller chunks. Returning every ballooned page immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.
 
 Full analysis: [docs/analysis.md](docs/analysis.md). Upstream discussion: [apple/containerization#1000](https://github.com/apple/containerization/pull/1000#issuecomment-7733265400).
 
@@ -171,7 +186,7 @@ It should list `libvzunmap.dylib (…, weak)`. Then:
 1. Start a VM with a balloon device.
 2. In the guest, allocate and free memory, for example `dd if=/dev/zero of=/dev/null bs=600M count=1`.
 3. Lower `targetVirtualMachineMemorySize`, for example with `container update --memory 200M <id>` in container's `memory-balloon` branch.
-4. Watch `footprint <pid of com.apple.Virtualization.VirtualMachine>` and `log stream --predicate 'subsystem == "io.soylent.vzunmap"'`. Because `MADV_FREE` is lazy, the drop can take a few minutes.
+4. Watch `footprint <pid of com.apple.Virtualization.VirtualMachine>` and `log stream --predicate 'subsystem == "io.soylent.vzunmap"'`. Fully ballooned chunks are freed at once; the rest waits for memory pressure because `MADV_FREE` is lazy.
 
 ## Restore the original binary
 

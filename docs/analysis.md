@@ -7,7 +7,7 @@ Host: Intel Core i5-1038NG7, 16 GiB, macOS 26.7.3 (25G342). Evidence only; anyth
 - **Not with Virtualization.framework as shipped.** The balloon takes memory from the guest, but macOS never gets it back, even under memory pressure.
 - **Cause 1: a no-op `madvise`.** On inflate VZ runs `madvise(MADV_FREE_REUSABLE)` on guest RAM, which XNU skips for this kind of memory (section 2).
 - **Cause 2: the EPT mapping.** With `MADV_FREE` instead, pages the guest has written stay referenced and modified while mapped into the guest, so pageout keeps them (section 6). Guest RAM is not wired. Why the EPT mapping holds them is in closed Hypervisor code and **unverified**.
-- **Fix, verified on Intel:** unmap ballooned pages from the guest (`hv_vm_unmap`), then `MADV_FREE`; map them back on deflate. Done by an injected library, macOS reclaimed all ballooned memory under pressure (section 7). Properly it belongs in Virtualization.framework (section 8). Bug report draft: `apple-feedback.md`.
+- **Fix, verified on Intel:** unmap ballooned pages from the guest (`hv_vm_unmap`), then `MADV_FREE`; map them back on deflate. Done by an injected library, macOS reclaimed all ballooned memory under pressure (section 7). Replacing fully ballooned 128 MiB chunks frees those immediately, without pressure (section 7). Properly it belongs in Virtualization.framework (section 8). Bug report draft: `apple-feedback.md`.
 
 ### 1. How VZ allocates guest RAM
 
@@ -93,6 +93,13 @@ Real VM (2 GiB container, guest wrote 1500 MiB, `container update --memory 300M`
 
 Deflate worked; the guest wrote 1.5 GiB again. Without pressure nothing is reclaimed: `vm.vm_page_free_target` is 4000 pages here.
 
+**Chunk replacement.** A guest RAM chunk (one 128 MiB ledger-tagged memory entry; VZ releases the port, so the mapping holds the only reference) whose pages are all ballooned is replaced with a fresh ledger-tagged entry by `mach_vm_map(FIXED|OVERWRITE|TAG(240))`. Dropping the last reference frees the old object's pages immediately. Same real VM, no pressure: 1799 → 520 MB within 2 s; 11 of 17 chunks replaced; after deflate the guest wrote 1.5 GiB again (1835 MB).
+
+What doesn't work (`epttest`, `VZALLOC=1`):
+- Overwriting part of a chunk: footprint unchanged (1537 MiB with half of each chunk overwritten); the object and its pages stay.
+- `mach_vm_purgable_control` and `mach_memory_entry_purgable_control`: `KERN_INVALID_ARGUMENT`. `memory_entry.defs` has no page or range operations for user space.
+- An anonymous replacement: counted twice in the footprint after the guest writes it (+3072 MiB for 1536 MiB); ledger-tagged counts once.
+
 Measurement pitfalls:
 - `vmmap`'s DIRTY column still shows the pages after `MADV_FREE` cleaned them (in `epttest`, `mach_memory_entry_get_page_counts` reports dirty 1 while `vmmap` shows 1.5 GiB dirty).
 - Inside the VM service, `mincore()` reports the ballooned pages not resident, and `mach_memory_entry_get_page_counts` returns `KERN_DENIED`.
@@ -104,4 +111,4 @@ Measurement pitfalls:
 2. **Deflate:** map the ranges back before completing the deflate request. Linux's driver waits for the host to complete it before releasing the pages (`leak_balloon()` → `tell_host()` blocks until the buffer is used; required with `VIRTIO_BALLOON_F_MUST_TELL_HOST`, which VZ offers). Balloon page migration deflates the same way.
 3. **Guest touches an inflated page:** handle the fault by mapping the page back, instead of treating it as an MMIO access.
 
-`MADV_FREE` is lazy: the pages count in the footprint until macOS needs memory. Returning them immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.
+`MADV_FREE` is lazy: the pages count in the footprint until macOS needs memory. Fully ballooned chunks can be freed at once by replacing them, as the library does. Returning every ballooned page immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.
