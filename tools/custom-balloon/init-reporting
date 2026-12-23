@@ -1,0 +1,33 @@
+#!/bin/busybox sh
+export PATH=/bin
+busybox mkdir -p /proc /sys /dev /tmp
+busybox mount -t proc proc /proc; busybox mount -t sysfs sys /sys; busybox mount -t devtmpfs dev /dev
+busybox mount -t tmpfs tmp /tmp
+exec </dev/hvc0 >/dev/hvc0 2>&1
+busybox stty -echo
+fill() { busybox dd if=/dev/zero of=/dev/null bs=1500M count=1 2>/dev/null || echo "@fill FAILED"; }
+busybox dd if=/dev/urandom of=/tmp/f bs=1M count=48 2>/dev/null
+busybox sha256sum /tmp/f > /tmp/s
+echo "@order $(busybox cat /sys/module/page_reporting/parameters/page_reporting_order)"
+if busybox grep -q fragtest /proc/cmdline; then
+  # 1000 MiB in 64 KiB files, then free every other file: 500 MiB free in 64 KiB holes.
+  busybox mkdir /tmp/x; cd /tmp/x
+  busybox dd if=/dev/zero bs=1M count=1000 2>/dev/null | busybox split -b 65536 -a 4 - f
+  echo "@FRAG"; read c
+  busybox ls | busybox awk 'NR%2' | busybox xargs busybox rm
+  echo "@buddyinfo $(busybox grep DMA32 /proc/buddyinfo)"; echo "@HOLES"; read c
+  echo "@after $(busybox grep DMA32 /proc/buddyinfo)"
+  busybox cat * | busybox tr -d '\0' | busybox wc -c | busybox sed 's/^/@nonzero bytes in kept files: /'; echo "@FRAGDONE"
+  while read c; do :; done
+fi
+# Three workers allocate, check and free memory while the guest reports free pages.
+for w in 1 2 3; do (n=0; bad=0; end=$(($(busybox date +%s) + 40))
+  while [ $(busybox date +%s) -lt $end ]; do
+    busybox cp /tmp/f /tmp/w$w; busybox sleep 1
+    busybox cmp /tmp/w$w /tmp/f || bad=$((bad+1)); busybox sha256sum -c /tmp/s >/dev/null || bad=$((bad+1))
+    busybox rm /tmp/w$w; busybox dd if=/dev/zero of=/dev/null bs=200M count=1 2>/dev/null; busybox sleep 2; n=$((n+1))
+  done; echo "@worker $w: $n rounds, $bad bad") & done; wait
+echo "@LOADED"
+fill; echo "@READY"
+read c; fill; busybox sha256sum -c /tmp/s; echo "@free $(busybox grep MemFree /proc/meminfo)"; echo "@DONE"
+while read c; do :; done

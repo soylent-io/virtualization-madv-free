@@ -39,7 +39,7 @@ Guest RAM is not wired. Pages stay referenced and modified while they're mapped 
 
 Calling `MADV_FREE` one 4 KiB page at a time doesn't help on Intel: all pages stay dirty (`STEP=4096 epttest guest`; [details](docs/analysis.md)).
 
-A custom balloon device in the host app doesn't return memory on Intel either, because it can only call `madvise` ([details](docs/analysis.md), `tools/custom-balloon`).
+A custom balloon device in the host app doesn't return memory on Intel either, because it can only call `madvise` ([details](docs/analysis.md), `tools/custom-balloon`). Together with the library it can: with free page reporting, an unpatched guest kernel and no balloon target, the VM's footprint fell from 2023 to 221 MB under memory pressure.
 
 ## The interposer (`interpose/`)
 
@@ -48,6 +48,7 @@ A custom balloon device in the host app doesn't return memory on Intel either, b
 - On `madvise(MADV_FREE_REUSABLE)` or `madvise(MADV_FREE)` over guest RAM (balloon inflate), it calls `hv_vm_unmap` for those pages, `madvise(MADV_FREE)`, then maps them straight back with `hv_vm_map`. They stay clean and reclaimable until the guest writes them.
 - On `madvise(MADV_FREE_REUSE)` (deflate), it only notes that the pages are in use again.
 - When every page of a guest RAM chunk is ballooned, it replaces the chunk with a fresh one (see below), which frees the chunk's memory at once.
+- A host app with its own balloon device can ask it to free pages the guest reported as free (`interpose/vzunmap_mailbox.h`).
 - Other calls pass through. It logs to subsystem `io.soylent.vzunmap`.
 
 ### Freeing whole chunks immediately
@@ -263,6 +264,6 @@ Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical
   interpose/build.sh libvzunmap.dylib
   DYLD_INSERT_LIBRARIES=$PWD/libvzunmap.dylib ./epttest balloon 240
   ```
-- `tools/custom-balloon/`: a virtio balloon on macOS 26's private custom device API. Run it with `run.sh KERNEL none|reusable|free|builtin [PRESSURE_MIB]`; needs `container` and AMFI off.
+- `tools/custom-balloon/`: a virtio balloon on macOS 26's private custom device API. Run it with `run.sh KERNEL none|reusable|free|builtin [PRESSURE_MIB]`; needs `container` and AMFI off. `run-reporting.sh KERNEL lib|control [PRESSURE_MIB|frag [ORDER]]` tests free page reporting; `lib` needs the library installed.
 - `docs/analysis.md`: disassembly, xnu source references and measurements.
 - `docs/apple-feedback.md`: the bug report text for Apple.

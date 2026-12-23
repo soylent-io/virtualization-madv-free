@@ -7,6 +7,8 @@
 // MADV_FREE is lazy. A guest RAM chunk (one VZ memory entry, 128 MiB) whose pages are all
 // ballooned is replaced at once with a fresh entry, which frees the old one immediately. This
 // relies on the guest deflating before it reuses pages (VIRTIO_BALLOON_F_MUST_TELL_HOST).
+// The host app can also ask for reported free pages to be freed, see vzunmap_mailbox.h. Chunks
+// are never replaced for those: the guest reuses them without telling the host.
 // Guest RAM is learned from hv_vm_map calls, chunks from mach_vm_map. Other calls pass through.
 // Disabled when /Library/Application Support/virtualization-madv-free/vzunmap.disable exists.
 #include <mach/mach.h>
@@ -17,8 +19,11 @@
 #include <os/log.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <notify.h>
+#include "vzunmap_mailbox.h"
 
 static uint64_t PG; // host page size: unmap granularity
 #define MAXR 256
@@ -42,6 +47,7 @@ static os_unfair_lock L = OS_UNFAIR_LOCK_INIT;
 static os_log_t lg;
 static int off;
 static uint64_t pg_ballooned;
+static void listen_for_requests(void);
 
 #define MAXC 1024
 #define GUEST_TAG 240
@@ -72,6 +78,8 @@ static hv_return_t my_hv_vm_map(void *uva, uint64_t gpa, size_t size, hv_flags_t
     if (!known && nr < MAXR && size % PG == 0 && (uintptr_t)uva % PG == 0) {
         uint64_t *g = calloc((size / PG + 63) / 64, 8);
         if (g) R[nr++] = (region_t){(uintptr_t)uva, gpa, size, flags, g};
+        static int listening;
+        if (!listening++) listen_for_requests();
         os_log(lg, "region uva 0x%lx gpa 0x%llx size 0x%zx flags 0x%llx", (uintptr_t)uva, gpa, size, flags);
     }
     os_unfair_lock_unlock(&L);
@@ -211,6 +219,64 @@ static int balloon(uintptr_t a, size_t len, int inflate) {
         });
     }
     return hit;
+}
+
+static _Atomic uint64_t f_calls, f_pages, f_rejected;
+
+// Host address of [gpa, gpa+len) if one region holds all of it. L held.
+static region_t *region_at(uint64_t gpa, uint64_t len) {
+    for (int i = 0; i < nr; i++)
+        if (gpa >= R[i].gpa && len <= R[i].size && gpa - R[i].gpa <= R[i].size - len) return &R[i];
+    return NULL;
+}
+
+static int free_reported(uint64_t gpa, uint64_t len) {
+    region_t *r = region_at(gpa, len);
+    uint64_t p = (gpa - r->gpa) / PG, n = len / PG;
+    if (unmap(r, p, n)) return 1;
+    int ret = madvise((void *)(r->uva + p * PG), n * PG, MADV_FREE);
+    map_back(r, p, n);
+    f_pages += n;
+    return ret;
+}
+
+static void handle_request(uint64_t st) {
+    uint64_t page = (st & 0xffffffff) << 12;
+    os_unfair_lock_lock(&L);
+    region_t *r = region_at(page, sizeof(vzunmap_mailbox_t));
+    vzunmap_mailbox_t *m = r ? (void *)(r->uva + (page - r->gpa)) : NULL, c;
+    uint32_t want = VZ_REQUEST;
+    // Every VM service gets the notification; only one has this request in its guest RAM.
+    if (!m || m->magic != VZUNMAP_MAGIC || (uint32_t)m->nonce != st >> 32 ||
+        !atomic_compare_exchange_strong(&m->state, &want, VZ_BUSY)) goto out;
+    memcpy(&c, m, sizeof c);
+    int bad = c.n > VZUNMAP_MAXN;
+    uint64_t keep = page & ~(PG - 1);
+    for (uint32_t i = 0; !bad && i < c.n; i++)
+        bad = !c.r[i].len || (c.r[i].gpa | c.r[i].len) % PG || !region_at(c.r[i].gpa, c.r[i].len);
+    for (uint32_t i = 0; !bad && i < c.n; i++) {
+        uint64_t a = c.r[i].gpa, e = a + c.r[i].len;
+        if (keep >= a && keep < e) { // not the mailbox page
+            if (keep > a) bad |= free_reported(a, keep - a);
+            a = keep + PG;
+        }
+        if (a < e) bad |= free_reported(a, e - a);
+    }
+    if (bad) f_rejected++;
+    if (++f_calls % 64 == 1 || bad)
+        os_log(lg, "reported: requests %llu failed %llu pages freed %llu", (uint64_t)f_calls, (uint64_t)f_rejected, (uint64_t)f_pages);
+    atomic_store(&m->state, bad ? VZ_FAILED : VZ_DONE);
+out:
+    os_unfair_lock_unlock(&L);
+}
+
+static void listen_for_requests(void) {
+    int token;
+    uint32_t e = notify_register_dispatch(VZUNMAP_NOTIFY, &token, dispatch_queue_create("io.soylent.vzunmap", NULL), ^(int t) {
+        uint64_t st = 0;
+        if (!notify_get_state(t, &st)) handle_request(st);
+    });
+    if (e) os_log_error(lg, "notify_register_dispatch -> %u", e);
 }
 
 static int my_madvise(void *addr, size_t len, int advice) {

@@ -109,6 +109,31 @@ From the xnu source, `MADV_FREE` clears the modified bit through every mapping (
 
 The guest then wrote all pages again with no further host call and no errors. So a balloon could skip the remap on deflate, and a guest touching an inflated page needs no fault handling; free page reporting needs exactly that. `libvzunmap.dylib` now does this (section 7). Not tested on Apple silicon.
 
+**Free page reporting works with an unpatched guest kernel, a custom balloon and the library.** `tools/custom-balloon/reporting.m` offers `VIRTIO_BALLOON_F_REPORTING`; the guest reports free memory by itself, with no balloon target.
+- **Addresses.** Linux reports pages as device-writable buffers, and `_VZVirtioQueueElement` gives only their size and a way to write into them. The app writes a random marker into the reported buffer, then searches guest RAM for the virtqueue: a page whose first descriptors add up to the element's size and start at a page holding the marker. From then on it reads the addresses from the ring (packed layout, `VIRTIO_F_RING_PACKED`). The search takes about 0.5 s, once per driver start. It depends on Linux's ring layout.
+- **Freeing.** The VM service's sandbox denies sockets, files and shared memory, but allows Darwin notifications. The app writes the address list into the first reported page and posts a notification with its page number; the library checks it, does `hv_vm_unmap`, `MADV_FREE`, `hv_vm_map`, and sets a done flag. Only then does the app return the element to the guest (`interpose/vzunmap_mailbox.h`). Chunks aren't replaced for reported pages, since the guest reuses them without telling the host.
+- Reading the queue address from the device's PCI registers in guest user space crashes the VM service (SIGILL).
+
+2 GiB guest, 4 CPUs, Linux 6.18; the guest wrote 1500 MiB and freed it, then a process filled 7 GiB of host memory with random data for 10 s:
+
+| | VM footprint before → after pressure | reports freed |
+|---|---|---|
+| with the library, run 1 | 1834 → 306 MB | 55 of 55 |
+| with the library, run 2 | 2023 → 221 MB | 54 of 54 |
+| without the library | 2025 → 2025 MB | 0 of 54 |
+
+Three workers copied, compared and checksummed files during reporting: no mismatch in 58 rounds with the library. Without pressure the footprint doesn't drop.
+
+`page_reporting.page_reporting_order` sets the smallest block reported. With 500 MiB freed in 64 KiB holes (which the buddy allocator held mostly as blocks of 32 KiB and less):
+
+| order | reported | reports | average wait per report |
+|---|---|---|---|
+| 9 (default, 2 MiB) | 8 MiB | 1 | 1.5 ms |
+| 4 (64 KiB) | 8 MiB | 2 | 1.5 ms |
+| 0 (4 KiB) | 471 MiB, over 31 s | 1010 | 0.7 ms |
+
+The checksum test also passed at order 0 (28 rounds).
+
 ### 7. Fix by interposition (`interpose/vzunmap.c`)
 
 `libvzunmap.dylib`, loaded into the VM service through a weak load command: on `madvise(MADV_FREE_REUSABLE)` over guest RAM it calls `hv_vm_unmap` for those pages, `madvise(MADV_FREE)`, then `hv_vm_map`; on `madvise(MADV_FREE_REUSE)` it only marks them as in use. Earlier builds mapped them back only on deflate; the measurements below are from those.
