@@ -79,6 +79,14 @@ See section 8 for the fix in Virtualization.framework. Free page reporting (`VIR
 
 From the xnu source, `MADV_FREE` clears the modified bit through every mapping (`pmap_x86_common.c` `phys_attribute_clear`), and pageout re-reads referenced/modified from all mappings before freeing (`vm_pageout.c`). What keeps them set for EPT-mapped pages is in the closed Hypervisor kext: **unverified**.
 
+**Page-by-page `MADV_FREE` doesn't help on Intel.** On Apple silicon, single-page `MADV_FREE_REUSABLE` calls are [reported](https://github.com/apple/containerization/pull/1000#issuecomment-7926362868) to clear the guest mapping's modified state where multi-page calls don't. Here, for 1.5 GiB written by the guest (`epttest`, dirty count from `mach_memory_entry_get_page_counts`):
+
+| method | dirty pages before → after | time |
+|---|---|---|
+| `MADV_FREE`, one call | 393,217 → 393,217 | 92 ms |
+| `MADV_FREE`, 4 KiB at a time (`STEP=4096`) | 393,217 → 393,217 | 660 ms |
+| `hv_vm_unmap`, then `MADV_FREE` | 393,217 → 1 | 77 ms (`MADV_FREE` only) |
+
 ### 7. Fix by interposition (`interpose/vzunmap.c`)
 
 `libvzunmap.dylib`, loaded into the VM service through a weak load command: on `madvise(MADV_FREE_REUSABLE)` over guest RAM it calls `hv_vm_unmap` for those pages, then `madvise(MADV_FREE)`; on `madvise(MADV_FREE_REUSE)` it maps them back with `hv_vm_map`.

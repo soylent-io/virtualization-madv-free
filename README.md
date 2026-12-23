@@ -37,6 +37,8 @@ Standalone test on Intel, macOS 26.7.3 (25G342), with `tools/memtest.c`: 256 MiB
 
 Guest RAM is not wired. Pages stay referenced and modified while they're mapped in EPT, so pageout keeps them. Why exactly is in closed Hypervisor code and unverified.
 
+Calling `MADV_FREE` one 4 KiB page at a time doesn't help on Intel: all pages stay dirty (`STEP=4096 epttest guest`; [details](docs/analysis.md)).
+
 ## The interposer (`interpose/`)
 
 `libvzunmap.dylib` applies that fix inside the VM service:

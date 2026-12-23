@@ -10,6 +10,8 @@
 //   overwrite    guest writes them, then per 1 MiB piece: hv_vm_unmap and mach_vm_map of fresh
 //                anonymous memory over it (VM_FLAGS_OVERWRITE); later hv_vm_map back, guest writes again.
 //                PART=2 overwrites every other piece only; TAGGED=1 uses ledger-tagged memory entries.
+// STEP=n (host, guest, guest-unmap) calls MADV_FREE in n-byte pieces instead of once; 4096 = page by page.
+// With one memory entry (no VZALLOC) the entry's resident and dirty page counts are printed too.
 // VZALLOC=1 allocates like VZ: 128 MiB memory entries mapped over a reservation, ports released.
 // usage: epttest host|guest|guest-unmap|balloon|overwrite [seconds]
 #include <Hypervisor/hv.h>
@@ -17,11 +19,13 @@
 #include <Hypervisor/hv_arch_vmx.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <mach/memory_entry.h>
 #include <mach/memory_object_types.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MEM (2048ull << 20)
@@ -37,6 +41,8 @@ static uint64_t fp(void) {
     return i.phys_footprint >> 20;
 }
 
+static mach_port_t entry_port; // whole guest RAM; not set with VZALLOC
+
 static void state(const char *what, char *p) {
     size_t n = DLEN / 4096;
     char *v = malloc(n);
@@ -49,6 +55,12 @@ static void state(const char *what, char *p) {
     }
     printf("%-22s footprint %4llu MiB  pages: incore %6zu ref %6zu mod %6zu ref_other %6zu mod_other %6zu\n",
            what, fp(), in, ref, mod, refo, modo);
+    if (entry_port) {
+        uint64_t res = 0, dirty = 0, swapped = 0;
+        kern_return_t kr = mach_memory_entry_get_page_counts(entry_port, &res, &dirty, &swapped);
+        if (kr) printf("%-22s get_page_counts -> 0x%x\n", "", kr);
+        else printf("%-22s entry: resident %6llu dirty %6llu swapped %6llu\n", "", res, dirty, swapped);
+    }
     free(v);
 }
 
@@ -154,6 +166,7 @@ int main(int argc, char **argv) {
                 MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | VM_PROT_ALL, &port, MACH_PORT_NULL)) return 1;
         if (mach_vm_map(mach_task_self(), &a, MEM, 0, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(240), port, 0, FALSE,
                         VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, VM_INHERIT_NONE)) return 1;
+        entry_port = port;
     }
     char *mem = (char *)a, *data = mem + DATA;
     CHK(hv_vm_create(HV_VM_DEFAULT));
@@ -220,8 +233,20 @@ int main(int argc, char **argv) {
     }
     printf("first data byte read by host: 0x%02x\n", (unsigned char)data[0]);
     state("after host read", data);
-    if (madvise(data, DLEN, MADV_FREE)) perror("madvise");
+    uint64_t step = getenv("STEP") ? strtoull(getenv("STEP"), NULL, 0) : DLEN;
+    if (!step || step % 4096 || DLEN % step) { fprintf(stderr, "bad STEP\n"); return 2; }
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (uint64_t o = 0; o < DLEN; o += step)
+        if (madvise(data + o, step, MADV_FREE)) { perror("madvise"); return 1; }
+    printf("MADV_FREE in %llu-byte pieces: %llu ms\n", step, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000);
     state("after MADV_FREE", data);
     for (int t = 0; t < secs; t += 15) { sleep(15); char l[32]; snprintf(l, sizeof l, "+%d s", t + 15); state(l, data); }
-    return 0;
+    if (!guest) return 0;
+    if (!strcmp(argv[1], "guest-unmap")) CHK(hv_vm_map(mem, 0, MEM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    guest_write(mem);
+    state("guest wrote again", data);
+    size_t bad = 0;
+    for (uint64_t o = 0; o < DLEN; o += 4096) bad += *(uint32_t *)(data + o) != 0x5a5a5a5a;
+    printf("pages not written by the guest: %zu\n", bad);
+    return bad != 0;
 }
