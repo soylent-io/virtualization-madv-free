@@ -98,6 +98,8 @@ What the library does, done properly in the balloon device:
 2. **Deflate:** map the ranges back before completing the deflate request. Linux's driver waits for the host to complete it before releasing the pages (`leak_balloon()` → `tell_host()` blocks until the buffer is used; required with `VIRTIO_BALLOON_F_MUST_TELL_HOST`, which VZ offers). Balloon page migration deflates the same way.
 3. **Guest touches an inflated page:** handle the fault by mapping the page back, instead of treating it as an MMIO access. Linux doesn't touch inflated pages, but other guests might.
 
+Steps 2 and 3 may be unnecessary: in `epttest guest-remap`, mapping the pages back right after `MADV_FREE` left them clean, macOS reclaimed them under pressure (1537 → 644 MiB), and the guest could write them again at any time. Not yet tried in the library or a real VM ([details](docs/analysis.md)).
+
 `MADV_FREE` is lazy: the pages count in the VM's footprint until macOS needs memory. The library frees fully ballooned 128 MiB chunks at once by replacing them; VZ could do the same, or use smaller chunks. Returning every ballooned page immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.
 
 Full analysis: [docs/analysis.md](docs/analysis.md). Upstream discussion: [apple/containerization#1000](https://github.com/apple/containerization/pull/1000#issuecomment-7733265400).

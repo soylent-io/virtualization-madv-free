@@ -87,7 +87,7 @@ From the xnu source, `MADV_FREE` clears the modified bit through every mapping (
 | `MADV_FREE`, 4 KiB at a time (`STEP=4096`) | 393,217 → 393,217 | 660 ms |
 | `hv_vm_unmap`, then `MADV_FREE` | 393,217 → 1 | 77 ms (`MADV_FREE` only) |
 
-**A custom balloon device doesn't help on Intel either.** macOS 27 has a public `VZCustomVirtioDevice`; macOS 26 has the same API as private `_VZ…` classes, which need `com.apple.private.virtualization` (so AMFI off). `tools/custom-balloon` implements virtio-balloon with it in the host app. macOS 26.7.3, 2 GiB guest, the guest wrote 1500 MiB, then the balloon took 1400 MiB:
+**A custom balloon device doesn't help on Intel either.** macOS 27 has a public `VZCustomVirtioDevice`; macOS 26 has the same API as private `_VZ…` classes (`_VZCustomVirtioDevice` is in the macOS 12.3 SDK, not in 11.3), which need `com.apple.private.virtualization` (so AMFI off). `tools/custom-balloon` implements virtio-balloon with it in the host app. macOS 26.7.3, 2 GiB guest, the guest wrote 1500 MiB, then the balloon took 1400 MiB:
 
 | balloon | VM footprint before → after inflating |
 |---|---|
@@ -99,6 +99,15 @@ From the xnu source, `MADV_FREE` clears the modified bit through every mapping (
 - Filling 3.5 GiB of host memory with random data lowered none of the footprints, including the one with the library, so that pressure was too low to show reclaim.
 - `updateDeviceSpecificConfiguration:completionHandler:` crashes the VM service on 26.7.3 (`dispatch_sync called on queue already owned by current thread`), so the balloon target can't be changed at run time. The test rebinds the guest's driver instead.
 - Apple silicon is untested.
+
+**Mapping the pages straight back keeps them freeable.** The pages don't have to stay unmapped: `hv_vm_unmap`, `MADV_FREE`, then `hv_vm_map` at once, per 1 MiB piece (`epttest guest-remap`). Then a process filled 7 GiB of host memory with random data for 10 s:
+
+| | dirty pages after `MADV_FREE` | footprint before → after pressure |
+|---|---|---|
+| `guest-remap` | 1 | 1537 → 644 MiB, nothing of it swapped |
+| `guest` (no unmap) | 393,217 | 1537 → 1537 MiB |
+
+The guest then wrote all pages again with no further host call and no errors. So a balloon could skip the remap on deflate, and a guest touching an inflated page needs no fault handling; free page reporting needs exactly that. Tested only in `epttest`: not in `libvzunmap.dylib` or a real VM, not with other vCPUs running during the brief unmap, and not on Apple silicon.
 
 ### 7. Fix by interposition (`interpose/vzunmap.c`)
 

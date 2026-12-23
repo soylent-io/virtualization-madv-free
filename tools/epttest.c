@@ -4,6 +4,8 @@
 //   host         host writes the pages
 //   guest        guest writes them
 //   guest-unmap  guest writes them, hv_vm_unmap before MADV_FREE
+//   guest-remap  guest writes them, then per 1 MiB piece (or STEP): hv_vm_unmap, MADV_FREE and
+//                hv_vm_map straight back; the guest writes again without any further host call
 //   balloon      guest writes them, then the host calls madvise like the VZ balloon does:
 //                MADV_FREE_REUSABLE in 1 MiB pieces, waits, MADV_FREE_REUSE, and the guest
 //                writes again. Run with DYLD_INSERT_LIBRARIES=libvzunmap.dylib to test it.
@@ -13,7 +15,7 @@
 // STEP=n (host, guest, guest-unmap) calls MADV_FREE in n-byte pieces instead of once; 4096 = page by page.
 // With one memory entry (no VZALLOC) the entry's resident and dirty page counts are printed too.
 // VZALLOC=1 allocates like VZ: 128 MiB memory entries mapped over a reservation, ports released.
-// usage: epttest host|guest|guest-unmap|balloon|overwrite [seconds]
+// usage: epttest host|guest|guest-unmap|guest-remap|balloon|overwrite [seconds]
 #include <Hypervisor/hv.h>
 #include <Hypervisor/hv_vmx.h>
 #include <Hypervisor/hv_arch_vmx.h>
@@ -146,7 +148,7 @@ static void guest_write(char *mem) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s host|guest|guest-unmap|balloon|overwrite [seconds]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: %s host|guest|guest-unmap|guest-remap|balloon|overwrite [seconds]\n", argv[0]); return 2; }
     int secs = argc > 2 ? atoi(argv[2]) : 120;
     mach_vm_address_t a = 0;
     if (getenv("VZALLOC")) {
@@ -234,10 +236,15 @@ int main(int argc, char **argv) {
     printf("first data byte read by host: 0x%02x\n", (unsigned char)data[0]);
     state("after host read", data);
     uint64_t step = getenv("STEP") ? strtoull(getenv("STEP"), NULL, 0) : DLEN;
+    int remap = !strcmp(argv[1], "guest-remap");
+    if (remap && !getenv("STEP")) step = PIECE;
     if (!step || step % 4096 || DLEN % step) { fprintf(stderr, "bad STEP\n"); return 2; }
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    for (uint64_t o = 0; o < DLEN; o += step)
+    for (uint64_t o = 0; o < DLEN; o += step) {
+        if (remap) CHK(hv_vm_unmap(DATA + o, step));
         if (madvise(data + o, step, MADV_FREE)) { perror("madvise"); return 1; }
+        if (remap) CHK(hv_vm_map(data + o, DATA + o, step, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    }
     printf("MADV_FREE in %llu-byte pieces: %llu ms\n", step, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000);
     state("after MADV_FREE", data);
     for (int t = 0; t < secs; t += 15) { sleep(15); char l[32]; snprintf(l, sizeof l, "+%d s", t + 15); state(l, data); }
