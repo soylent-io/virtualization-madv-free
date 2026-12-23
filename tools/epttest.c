@@ -9,6 +9,7 @@
 //   balloon      guest writes them, then the host calls madvise like the VZ balloon does:
 //                MADV_FREE_REUSABLE in 1 MiB pieces, waits, MADV_FREE_REUSE, and the guest
 //                writes again. Run with DYLD_INSERT_LIBRARIES=libvzunmap.dylib to test it.
+//                NOREUSE=1 skips MADV_FREE_REUSE: the guest reuses pages without telling the host.
 //   overwrite    guest writes them, then per 1 MiB piece: hv_vm_unmap and mach_vm_map of fresh
 //                anonymous memory over it (VM_FLAGS_OVERWRITE); later hv_vm_map back, guest writes again.
 //                PART=2 overwrites every other piece only; TAGGED=1 uses ledger-tagged memory entries.
@@ -193,7 +194,7 @@ int main(int argc, char **argv) {
             if (madvise(data + o, 1 << 20, MADV_FREE_REUSABLE)) { perror("madvise REUSABLE"); return 1; }
         state("after REUSABLE", data);
         for (int t = 0; t < secs; t += 15) { sleep(15); char l[32]; snprintf(l, sizeof l, "+%d s", t + 15); state(l, data); }
-        for (uint64_t o = 0; o < DLEN; o += 1 << 20)
+        for (uint64_t o = 0; o < DLEN && !getenv("NOREUSE"); o += 1 << 20)
             if (madvise(data + o, 1 << 20, MADV_FREE_REUSE)) { perror("madvise REUSE"); return 1; }
         state("after REUSE", data);
         guest_write(mem);

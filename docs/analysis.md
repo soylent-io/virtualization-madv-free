@@ -107,11 +107,13 @@ From the xnu source, `MADV_FREE` clears the modified bit through every mapping (
 | `guest-remap` | 1 | 1537 → 644 MiB, nothing of it swapped |
 | `guest` (no unmap) | 393,217 | 1537 → 1537 MiB |
 
-The guest then wrote all pages again with no further host call and no errors. So a balloon could skip the remap on deflate, and a guest touching an inflated page needs no fault handling; free page reporting needs exactly that. Tested only in `epttest`: not in `libvzunmap.dylib` or a real VM, not with other vCPUs running during the brief unmap, and not on Apple silicon.
+The guest then wrote all pages again with no further host call and no errors. So a balloon could skip the remap on deflate, and a guest touching an inflated page needs no fault handling; free page reporting needs exactly that. `libvzunmap.dylib` now does this (section 7). Not tested on Apple silicon.
 
 ### 7. Fix by interposition (`interpose/vzunmap.c`)
 
-`libvzunmap.dylib`, loaded into the VM service through a weak load command: on `madvise(MADV_FREE_REUSABLE)` over guest RAM it calls `hv_vm_unmap` for those pages, then `madvise(MADV_FREE)`; on `madvise(MADV_FREE_REUSE)` it maps them back with `hv_vm_map`.
+`libvzunmap.dylib`, loaded into the VM service through a weak load command: on `madvise(MADV_FREE_REUSABLE)` over guest RAM it calls `hv_vm_unmap` for those pages, `madvise(MADV_FREE)`, then `hv_vm_map`; on `madvise(MADV_FREE_REUSE)` it only marks them as in use. Earlier builds mapped them back only on deflate; the measurements below are from those.
+
+**Current build**, real VM with 4 CPUs and 2 GiB: 117 checksum rounds in three workers through six inflate/deflate cycles without a mismatch. In a fresh VM a 300 MB target took the footprint from 1815 to 535 MB within 3 s, three times in a row. In the VM that had run the load, 447,488 pages were ballooned but no chunk was replaced (1869 → 1858 MB): most likely every chunk still held some page in use. Under pressure it fell to 396 MB.
 
 Real VM (2 GiB container, guest wrote 1500 MiB, `container update --memory 300M`): 447,488 pages unmapped, every `MADV_FREE` succeeded. Then a process filled free memory plus extra with incompressible data for 30 s:
 

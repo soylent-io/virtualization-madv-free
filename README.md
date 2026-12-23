@@ -1,6 +1,6 @@
 # virtualization-madv-free
 
-An experimental patch for Virtualization.framework that lets macOS reclaim memory taken by the virtio memory balloon. A small library loaded into the VM service removes ballooned pages from the guest's memory map and frees them with `MADV_FREE`. **Result on Intel:** every 128 MiB chunk of guest RAM that is entirely ballooned is freed at once; the rest of the ballooned pages become reclaimable, and macOS takes them back when it needs memory.
+An experimental patch for Virtualization.framework that lets macOS reclaim memory taken by the virtio memory balloon. A small library loaded into the VM service takes ballooned pages out of the guest's memory map, frees them with `MADV_FREE` and maps them back. **Result on Intel:** every 128 MiB chunk of guest RAM that is entirely ballooned is freed at once; the rest of the ballooned pages become reclaimable, and macOS takes them back when it needs memory.
 
 > [!WARNING]
 > This modifies the macOS system volume. It needs System Integrity Protection (SIP), the sealed system volume and AMFI (Apple's code-signing enforcement) disabled, which removes core macOS security protections. Use it only on a machine you're prepared to weaken, and keep backups.
@@ -45,8 +45,8 @@ A custom balloon device in the host app doesn't return memory on Intel either, b
 
 `libvzunmap.dylib` applies that fix inside the VM service:
 - It learns guest RAM from `hv_vm_map` calls.
-- On `madvise(MADV_FREE_REUSABLE)` or `madvise(MADV_FREE)` over guest RAM (balloon inflate), it calls `hv_vm_unmap` for those pages, then `madvise(MADV_FREE)`.
-- On `madvise(MADV_FREE_REUSE)` (deflate), it maps the pages back with `hv_vm_map` before the call returns, so before the guest is told.
+- On `madvise(MADV_FREE_REUSABLE)` or `madvise(MADV_FREE)` over guest RAM (balloon inflate), it calls `hv_vm_unmap` for those pages, `madvise(MADV_FREE)`, then maps them straight back with `hv_vm_map`. They stay clean and reclaimable until the guest writes them.
+- On `madvise(MADV_FREE_REUSE)` (deflate), it only notes that the pages are in use again.
 - When every page of a guest RAM chunk is ballooned, it replaces the chunk with a fresh one (see below), which frees the chunk's memory at once.
 - Other calls pass through. It logs to subsystem `io.soylent.vzunmap`.
 
@@ -85,7 +85,12 @@ Tested with `epttest balloon` (inflate in 1 MiB pieces, wait, deflate, guest wri
   | free + 3 GiB | 314 MB (the VM used 309 MB after boot) | 2.25 MB |
 
   The kernel reclaimed the ballooned pages as clean pages first; nothing of the VM was swapped.
-- Deflating mapped the pages back; the guest wrote 1.5 GiB again without errors.
+- After deflating, the guest wrote 1.5 GiB again without errors.
+
+These runs used builds that kept ballooned pages unmapped until deflate. The current build maps them back at once (4 CPUs, 2 GiB container):
+- **Integrity:** three workers checksummed and compared files through six inflate/deflate cycles (700 MB ↔ 2 GiB): 117 rounds, no mismatch.
+- **Fresh VM, no pressure:** 1815 → 535 MB within 3 s at a 300 MB target; the same in three cycles in a row.
+- **After that load, no pressure:** 1869 → 1858 MB; no chunk was fully ballooned, most likely because guest pages in use were spread over all of them. Under pressure (7 GiB of random data) it fell to 396 MB.
 
 Without the library, under critical pressure the same VM returned only about 40 MB (see Status).
 
@@ -98,7 +103,7 @@ What the library does, done properly in the balloon device:
 2. **Deflate:** map the ranges back before completing the deflate request. Linux's driver waits for the host to complete it before releasing the pages (`leak_balloon()` → `tell_host()` blocks until the buffer is used; required with `VIRTIO_BALLOON_F_MUST_TELL_HOST`, which VZ offers). Balloon page migration deflates the same way.
 3. **Guest touches an inflated page:** handle the fault by mapping the page back, instead of treating it as an MMIO access. Linux doesn't touch inflated pages, but other guests might.
 
-Steps 2 and 3 may be unnecessary: in `epttest guest-remap`, mapping the pages back right after `MADV_FREE` left them clean, macOS reclaimed them under pressure (1537 → 644 MiB), and the guest could write them again at any time. Not yet tried in the library or a real VM ([details](docs/analysis.md)).
+Steps 2 and 3 may be unnecessary: in `epttest guest-remap`, mapping the pages back right after `MADV_FREE` left them clean, macOS reclaimed them under pressure (1537 → 644 MiB), and the guest could write them again at any time. The library now works this way ([details](docs/analysis.md)).
 
 `MADV_FREE` is lazy: the pages count in the VM's footprint until macOS needs memory. The library frees fully ballooned 128 MiB chunks at once by replacing them; VZ could do the same, or use smaller chunks. Returning every ballooned page immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.
 
@@ -242,7 +247,7 @@ Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical
 **Not tested:**
 - **Apple Silicon**, entirely, including whether `-arm64e_preview_abi` is needed and sufficient.
 - **Long-running guests** under repeated inflate and deflate.
-- **Guest kernels other than Linux.** The library relies on the guest telling the host before it reuses ballooned pages, as Linux does; a guest that touches an unmapped page would likely crash the VM.
+- **Guest kernels other than Linux.** Chunk replacement relies on the guest telling the host before it reuses ballooned pages, as Linux does; a guest that doesn't could lose data written to such a page.
 
 ## Files
 
