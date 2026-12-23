@@ -39,6 +39,8 @@ Guest RAM is not wired. Pages stay referenced and modified while they're mapped 
 
 Calling `MADV_FREE` one 4 KiB page at a time doesn't help on Intel: all pages stay dirty (`STEP=4096 epttest guest`; [details](docs/analysis.md)).
 
+A custom balloon device in the host app doesn't return memory on Intel either, because it can only call `madvise` ([details](docs/analysis.md), `tools/custom-balloon`).
+
 ## The interposer (`interpose/`)
 
 `libvzunmap.dylib` applies that fix inside the VM service:
@@ -257,5 +259,6 @@ Only about 40 MB of the roughly 560 MiB ballooned was returned, even at critical
   interpose/build.sh libvzunmap.dylib
   DYLD_INSERT_LIBRARIES=$PWD/libvzunmap.dylib ./epttest balloon 240
   ```
+- `tools/custom-balloon/`: a virtio balloon on macOS 26's private custom device API. Run it with `run.sh KERNEL none|reusable|free|builtin [PRESSURE_MIB]`; needs `container` and AMFI off.
 - `docs/analysis.md`: disassembly, xnu source references and measurements.
 - `docs/apple-feedback.md`: the bug report text for Apple.

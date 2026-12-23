@@ -1,0 +1,14 @@
+#!/bin/busybox sh
+export PATH=/bin:/sbin:/usr/bin
+busybox mkdir -p /proc /sys /dev
+busybox mount -t proc proc /proc; busybox mount -t sysfs sys /sys; busybox mount -t devtmpfs dev /dev
+exec </dev/hvc0 >/dev/hvc0 2>&1
+busybox stty -echo
+w() { busybox dd if=/dev/zero of=/dev/null bs=1500M count=1 2>&1 | busybox tail -1; }
+B=/sys/bus/virtio/drivers/virtio_balloon
+V=$(busybox ls $B | busybox grep ^virtio | busybox head -1)
+echo $V > $B/unbind; echo "@UNBOUND $V"
+w; echo "@READY"
+while read c; do
+  case $c in inflate) echo $V > $B/bind;; deflate) echo $V > $B/unbind; echo "@DEFLATED";; mem) busybox grep -E "MemTotal|MemFree" /proc/meminfo;; go) w; echo "@DONE";; esac
+done

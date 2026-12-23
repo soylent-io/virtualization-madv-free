@@ -87,6 +87,19 @@ From the xnu source, `MADV_FREE` clears the modified bit through every mapping (
 | `MADV_FREE`, 4 KiB at a time (`STEP=4096`) | 393,217 → 393,217 | 660 ms |
 | `hv_vm_unmap`, then `MADV_FREE` | 393,217 → 1 | 77 ms (`MADV_FREE` only) |
 
+**A custom balloon device doesn't help on Intel either.** macOS 27 has a public `VZCustomVirtioDevice`; macOS 26 has the same API as private `_VZ…` classes, which need `com.apple.private.virtualization` (so AMFI off). `tools/custom-balloon` implements virtio-balloon with it in the host app. macOS 26.7.3, 2 GiB guest, the guest wrote 1500 MiB, then the balloon took 1400 MiB:
+
+| balloon | VM footprint before → after inflating |
+|---|---|
+| custom, `MADV_FREE_REUSABLE` per 4 KiB page | 1620 → 1620 MB |
+| custom, `MADV_FREE` per 4 KiB page | 1612 → 1612 MB |
+| VZ's own, with `libvzunmap.dylib` | 1614 → 590 MB |
+
+- Inflate and deflate worked (358,400 pages, no errors). After `madvise`, `mincore()` in the host app still reported every resident ballooned page modified. The host app has no way to remove pages from the guest's EPT mapping.
+- Filling 3.5 GiB of host memory with random data lowered none of the footprints, including the one with the library, so that pressure was too low to show reclaim.
+- `updateDeviceSpecificConfiguration:completionHandler:` crashes the VM service on 26.7.3 (`dispatch_sync called on queue already owned by current thread`), so the balloon target can't be changed at run time. The test rebinds the guest's driver instead.
+- Apple silicon is untested.
+
 ### 7. Fix by interposition (`interpose/vzunmap.c`)
 
 `libvzunmap.dylib`, loaded into the VM service through a weak load command: on `madvise(MADV_FREE_REUSABLE)` over guest RAM it calls `hv_vm_unmap` for those pages, then `madvise(MADV_FREE)`; on `madvise(MADV_FREE_REUSE)` it maps them back with `hv_vm_map`.
