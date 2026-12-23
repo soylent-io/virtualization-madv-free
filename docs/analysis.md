@@ -7,7 +7,7 @@ Host: Intel Core i5-1038NG7, 16 GiB, macOS 26.7.3 (25G342). Evidence only; anyth
 - **Not with Virtualization.framework as shipped.** The balloon takes memory from the guest, but macOS never gets it back, even under memory pressure.
 - **Cause 1: a no-op `madvise`.** On inflate VZ runs `madvise(MADV_FREE_REUSABLE)` on guest RAM, which XNU skips for this kind of memory (section 2).
 - **Cause 2: the EPT mapping.** With `MADV_FREE` instead, pages the guest has written stay referenced and modified while mapped into the guest, so pageout keeps them (section 6). Guest RAM is not wired. Why the EPT mapping holds them is in closed Hypervisor code and **unverified**.
-- **Fix, verified on Intel:** unmap ballooned pages from the guest (`hv_vm_unmap`), then `MADV_FREE`; map them back on deflate. Done by an injected library, macOS reclaimed all ballooned memory under pressure (section 7). Replacing fully ballooned 128 MiB chunks frees those immediately, without pressure (section 7). Properly it belongs in Virtualization.framework (section 8). Bug report draft: `apple-feedback.md`.
+- **Fix, verified on Intel:** unmap ballooned pages from the guest (`hv_vm_unmap`), `MADV_FREE`, and map them straight back. Done by an injected library, macOS reclaimed all ballooned memory under pressure (section 7). Replacing fully ballooned 128 MiB chunks frees those immediately, without pressure (section 7). Properly it belongs in Virtualization.framework (section 8). Bug report draft: `apple-feedback.md`.
 
 ### 1. How VZ allocates guest RAM
 
@@ -139,8 +139,7 @@ Measurement pitfalls:
 
 ### 8. The fix in Virtualization.framework
 
-1. **Inflate:** remove the inflated guest-physical ranges from the guest's memory map (`hv_vm_unmap` or its internal equivalent), then discard the host pages with `MADV_FREE`. `MADV_FREE_REUSABLE`, `MADV_DONTNEED` and `MADV_ZERO` don't work on this memory. On Apple Silicon only whole 16 KiB host pages can be unmapped, so 4 KiB balloon pages need coalescing.
-2. **Deflate:** map the ranges back before completing the deflate request. Linux's driver waits for the host to complete it before releasing the pages (`leak_balloon()` → `tell_host()` blocks until the buffer is used; required with `VIRTIO_BALLOON_F_MUST_TELL_HOST`, which VZ offers). Balloon page migration deflates the same way.
-3. **Guest touches an inflated page:** handle the fault by mapping the page back, instead of treating it as an MMIO access.
+1. **Inflate:** remove the inflated guest-physical ranges from the guest's memory map (`hv_vm_unmap` or its internal equivalent), discard the host pages with a call that works on this memory, and map the ranges back before completing the request. The pages stay clean and reclaimable until the guest writes them. `MADV_FREE` works; `MADV_FREE_REUSABLE`, `MADV_DONTNEED` and `MADV_ZERO` don't. On Apple Silicon only whole 16 KiB host pages can be unmapped, so 4 KiB balloon pages need coalescing.
+2. **Deflate:** nothing to remap, and a guest that touches an inflated page doesn't hit a hole. Only replacing whole chunks (below) depends on the guest deflating before it reuses pages. Linux does: `leak_balloon()` → `tell_host()` blocks until the host completes the request, as `VIRTIO_BALLOON_F_MUST_TELL_HOST` requires, and VZ offers that feature.
 
 `MADV_FREE` is lazy: the pages count in the footprint until macOS needs memory. Fully ballooned chunks can be freed at once by replacing them, as the library does. Returning every ballooned page immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.

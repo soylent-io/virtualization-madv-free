@@ -17,7 +17,7 @@ Cause, from the disassembly of the shipping binary (the arm64e slice has the sam
 
 4. **`MADV_FREE` alone doesn't help either: the EPT mapping keeps the pages.** Pages the guest has written stay referenced and modified while they're mapped into the guest, so pageout never frees them. With the shipping binary patched to call `MADV_FREE` on inflate (SIP disabled, ad-hoc signed), a real VM returned only ~40 MB of ~560 MiB ballooned under critical memory pressure. In a standalone test (B), calling `hv_vm_unmap()` before `MADV_FREE` made the same pages reclaimable. Guest RAM is not wired.
 
-Doing exactly that inside the VM service fixes it: a library that calls `hv_vm_unmap()` on inflated pages before `MADV_FREE`, and `hv_vm_map()` on deflate, let macOS reclaim all ballooned memory under pressure (see Actual).
+Doing exactly that inside the VM service fixes it: a library that calls `hv_vm_unmap()`, `MADV_FREE` and `hv_vm_map()` on inflated pages lets macOS reclaim the ballooned memory under pressure (see Actual).
 
 ## Steps to reproduce
 
@@ -30,6 +30,7 @@ Doing exactly that inside the VM service fixes it: a library that calls `hv_vm_u
 **B. Standalone** (attached `epttest.c`; build with `clang -framework Hypervisor`, ad-hoc sign with `com.apple.security.hypervisor`): 2 GiB allocated like VZ and mapped with `hv_vm_map()`; a minimal guest writes 1.5 GiB; then `MADV_FREE`.
 - `./epttest guest 180`: pages stay mapped in EPT.
 - `./epttest guest-unmap 180`: `hv_vm_unmap()` before `MADV_FREE`.
+- `./epttest guest-remap 180`: the same, then `hv_vm_map()` right after `MADV_FREE`.
 - `./epttest host 180`: control; the host writes the pages.
 
 ## Expected
@@ -41,15 +42,16 @@ Footprint drops by roughly the inflated amount, at the latest when macOS needs t
 Measured on a MacBook Pro (Intel Core i5-1038NG7, 16 GiB), macOS 26.7.3 (25G342).
 
 - **A:** footprint 864–865 MB before and after inflating, unchanged after 60 s. During one inflate of about 168,000 pages, `vm.reusable_pages_shared` rose by 1,243.
-- **B,** no memory pressure, `mincore()` counts after `MADV_FREE`:
+- **B,** no added memory pressure except in the last row, `mincore()` counts after `MADV_FREE`:
 
 | case | referenced / modified pages | footprint |
 |---|---|---|
 | host wrote the pages | 0 / 0 | freed |
 | guest wrote them, still mapped in EPT | 393k / 393k | 1537 MiB, unchanged for 180 s |
 | guest wrote them, `hv_vm_unmap` before `MADV_FREE` | 0 / 0 | 1537 → 1 MiB in 165 s |
+| the same, mapped back right after `MADV_FREE` | 0 / 0 | 1537 → 644 MiB under pressure (7 GiB of random data for 10 s) |
 
-- **Real VM with the unmap-then-`MADV_FREE` library** (2 GiB guest wrote 1500 MiB, target 300 MiB), then a process filled free memory plus extra with incompressible data:
+- **Real VM with an earlier build of the library, which mapped the pages back only on deflate** (2 GiB guest wrote 1500 MiB, target 300 MiB), then a process filled free memory plus extra with incompressible data:
 
 | pressure | VM footprint | swap used |
 |---|---|---|
@@ -57,12 +59,13 @@ Measured on a MacBook Pro (Intel Core i5-1038NG7, 16 GiB), macOS 26.7.3 (25G342)
 | free + 1.5 GiB | 873 MB | 0 |
 | free + 3 GiB | 314 MB (309 MB after boot) | 2.25 MB |
 
+- **Real VM with the current library, which maps the pages straight back** (4 CPUs, 2 GiB, after a mixed load, target 300 MiB): 1869 → 1858 MB without pressure, 396 MB after filling 7 GiB of host memory. File checksums stayed correct through six inflate/deflate cycles under load.
+
 ## Requested fix
 
 In the balloon device:
-1. **Inflate:** remove the inflated guest-physical ranges from the guest's memory map, then discard the host pages with a call that works on this memory (`MADV_FREE` does; `MADV_FREE_REUSABLE`, `MADV_DONTNEED` and `MADV_ZERO` don't). On Apple Silicon only whole 16 KiB host pages can be unmapped, so 4 KiB balloon pages need coalescing.
-2. **Deflate:** map the ranges back before completing the deflate request. Linux's driver waits for the host to complete it before releasing the pages (`leak_balloon()` → `tell_host()` blocks until the buffer is used; required with `VIRTIO_BALLOON_F_MUST_TELL_HOST`, which VZ offers). Balloon page migration deflates the same way.
-3. **Guest touches an inflated page:** map it back instead of treating the access as an MMIO error.
+1. **Inflate:** remove the inflated guest-physical ranges from the guest's memory map (`hv_vm_unmap` or its internal equivalent), discard the host pages with a call that works on this memory, and map the ranges back before completing the request. The pages stay clean and reclaimable until the guest writes them. `MADV_FREE` works; `MADV_FREE_REUSABLE`, `MADV_DONTNEED` and `MADV_ZERO` don't. On Apple Silicon only whole 16 KiB host pages can be unmapped, so 4 KiB balloon pages need coalescing.
+2. **Deflate:** nothing to remap, and a guest that touches an inflated page doesn't hit a hole. Only replacing whole chunks (below) depends on the guest deflating before it reuses pages. Linux does: `leak_balloon()` → `tell_host()` blocks until the host completes the request, as `VIRTIO_BALLOON_F_MUST_TELL_HOST` requires, and VZ offers that feature.
 
 `MADV_FREE` is lazy, so the footprint drops only when macOS needs memory. The interposer frees fully ballooned 128 MiB chunks at once by mapping a fresh memory entry over them (real VM: 1799 → 520 MB within 2 s). Returning every page immediately would need an immediate discard for ledger-tagged memory, for example `vm_map_reusable_pages()` handling `use_pmap = FALSE` entries.
 

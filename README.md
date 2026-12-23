@@ -99,11 +99,8 @@ Don't judge this by `vmmap`: its DIRTY column still shows the pages after `MADV_
 ## The proper fix in Virtualization.framework
 
 What the library does, done properly in the balloon device:
-1. **Inflate:** remove the inflated guest-physical ranges from the guest's memory map (`hv_vm_unmap` or its internal equivalent), then discard the host pages with a call that works on this memory. `MADV_FREE` works; `MADV_FREE_REUSABLE`, `MADV_DONTNEED` and `MADV_ZERO` don't. On Apple Silicon only whole 16 KiB host pages can be unmapped, so 4 KiB balloon pages need coalescing.
-2. **Deflate:** map the ranges back before completing the deflate request. Linux's driver waits for the host to complete it before releasing the pages (`leak_balloon()` → `tell_host()` blocks until the buffer is used; required with `VIRTIO_BALLOON_F_MUST_TELL_HOST`, which VZ offers). Balloon page migration deflates the same way.
-3. **Guest touches an inflated page:** handle the fault by mapping the page back, instead of treating it as an MMIO access. Linux doesn't touch inflated pages, but other guests might.
-
-Steps 2 and 3 may be unnecessary: in `epttest guest-remap`, mapping the pages back right after `MADV_FREE` left them clean, macOS reclaimed them under pressure (1537 → 644 MiB), and the guest could write them again at any time. The library now works this way ([details](docs/analysis.md)).
+1. **Inflate:** remove the inflated guest-physical ranges from the guest's memory map (`hv_vm_unmap` or its internal equivalent), discard the host pages with a call that works on this memory, and map the ranges back before completing the request. The pages stay clean and reclaimable until the guest writes them. `MADV_FREE` works; `MADV_FREE_REUSABLE`, `MADV_DONTNEED` and `MADV_ZERO` don't. On Apple Silicon only whole 16 KiB host pages can be unmapped, so 4 KiB balloon pages need coalescing.
+2. **Deflate:** nothing to remap, and a guest that touches an inflated page doesn't hit a hole. Only replacing whole chunks (below) depends on the guest deflating before it reuses pages. Linux does: `leak_balloon()` → `tell_host()` blocks until the host completes the request, as `VIRTIO_BALLOON_F_MUST_TELL_HOST` requires, and VZ offers that feature.
 
 `MADV_FREE` is lazy: the pages count in the VM's footprint until macOS needs memory. The library frees fully ballooned 128 MiB chunks at once by replacing them; VZ could do the same, or use smaller chunks. Returning every ballooned page immediately needs an immediate discard for ledger-tagged memory, for example `MADV_FREE_REUSABLE` handling `use_pmap = FALSE` entries in xnu.
 
