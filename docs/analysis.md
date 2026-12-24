@@ -124,6 +124,8 @@ The guest then wrote all pages again with no further host call and no errors. So
 
 Three workers copied, compared and checksummed files during reporting: no mismatch in 58 rounds with the library. Without pressure the footprint doesn't drop.
 
+**Guests above 3 GiB.** On Intel, VZ puts guest RAM up to 3 GiB at guest-physical 0 and the rest at 4 GiB, and `guestMemoryAtPhysicalAddress:length:` returns nil for a range that touches the gap or crosses it, so an app has to map and search the two parts separately. In a 6 GiB VM the virtqueue itself was above 4 GiB (0x101335000) and the search took 1.8 s. With the library, after the guest wrote and freed 4500 MiB, 7 GiB of pressure took the footprint from 2848 to 427 MB. All 114 reports were located and freed (6182 of 10956 MiB at or above 4 GiB), with no mismatch in 27 checksum rounds. There was no control run at this size.
+
 `page_reporting.page_reporting_order` sets the smallest block reported. With 500 MiB freed in 64 KiB holes (which the buddy allocator held mostly as blocks of 32 KiB and less):
 
 | order | reported | reports | average wait per report |

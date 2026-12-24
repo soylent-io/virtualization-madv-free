@@ -8,7 +8,7 @@
 // Needs com.apple.private.virtualization, so AMFI must be off. Run it with run-reporting.sh.
 // PRESSURE_MIB "frag" instead tests fragmented free memory: 500 MiB free in 64 KiB holes.
 // ORDER sets page_reporting.page_reporting_order (default 9: 2 MiB blocks; 0: single pages).
-// usage: reporting KERNEL INITRD lib|control PRESSURE_MIB|frag [ORDER]
+// usage: reporting KERNEL INITRD lib|control PRESSURE_MIB|frag [ORDER [GUEST_MIB]]
 #import <Virtualization/Virtualization.h>
 #import <objc/message.h>
 #include <notify.h>
@@ -16,10 +16,14 @@
 #include "../../interpose/vzunmap_mailbox.h"
 #define MSG(R, ...) ((R(*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
 #define S(x) NSSelectorFromString(@x)
-#define RAM (2048ull << 20)
 #define F_REPORTING 5
 
 typedef struct { uint64_t addr; uint32_t len; uint16_t id, flags; } desc_t; // packed ring; flags: NEXT 1, WRITE 2
+
+// Guest RAM on Intel: up to 3 GiB from 0, the rest from 4 GiB. A mapping can't cross the gap.
+static struct { uint64_t gpa, len; } part[2];
+static int parts;
+static uint64_t highBytes; // reported memory at or above 4 GiB
 
 static id dev, ringMem;
 static desc_t *ring;
@@ -49,12 +53,18 @@ static void snap(const char *what) {
            reports, located >> 20, freed >> 20);
 }
 
+static BOOL inRam(uint64_t gpa, uint64_t len) {
+    for (int i = 0; i < parts; i++)
+        if (gpa >= part[i].gpa && len <= part[i].len && gpa - part[i].gpa <= part[i].len - len) return YES;
+    return NO;
+}
+
 // Descriptors of the element at ring index h if they add up to `total` bytes, else 0.
 static int chain(desc_t *d, uint32_t h, uint32_t n, uint64_t total) {
     uint64_t sum = 0;
     for (int k = 0; k < VZUNMAP_MAXN; k++) {
         desc_t *x = &d[(h + k) % n];
-        if (!x->len || ((x->addr | x->len) & 4095) || x->addr >= RAM || x->addr + x->len > RAM || !(x->flags & 2)) return 0;
+        if (!x->len || ((x->addr | x->len) & 4095) || !inRam(x->addr, x->len) || !(x->flags & 2)) return 0;
         sum += x->len;
         if (!(x->flags & 1)) return sum == total ? k + 1 : 0;
     }
@@ -63,19 +73,25 @@ static int chain(desc_t *d, uint32_t h, uint32_t n, uint64_t total) {
 static BOOL marked(uint64_t gpa, uint64_t mark) { return *(uint64_t *)bytes(guestMem(gpa, 4096)) == mark; }
 
 static void findRing(uint64_t total, uint64_t mark) {
-    @autoreleasepool {
-        char *ram = bytes(guestMem(0, RAM)), *v = malloc(RAM >> 12);
-        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), at = 0;
-        int hits = 0;
-        mincore(ram, RAM, v);
-        for (uint64_t p = 0; p < RAM >> 12; p++) {
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), at = 0;
+    int hits = 0;
+    for (int i = 0; i < parts; i++) @autoreleasepool {
+        id mem = guestMem(part[i].gpa, part[i].len);
+        if (!mem) { printf("no mapping for guest RAM at 0x%llx\n", part[i].gpa); continue; }
+        char *ram = bytes(mem), *v = malloc(part[i].len >> 12);
+        mincore(ram, part[i].len, v);
+        for (uint64_t p = 0; p < part[i].len >> 12; p++) {
             desc_t *d = (desc_t *)(ram + (p << 12));
-            if ((v[p] & 1) && chain(d, 0, 256, total) && *(uint64_t *)(ram + d->addr) == mark) { hits++; at = p << 12; }
+            if ((v[p] & 1) && chain(d, 0, 256, total) && marked(d->addr, mark)) { hits++; at = part[i].gpa + (p << 12); }
         }
         free(v);
-        printf("queue search: %d match(es), ring at 0x%llx, %llu ms\n", hits, at, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000);
-        if (hits == 1) { ringMem = guestMem(at, 16384); ring = (desc_t *)bytes(ringMem); pos = 0; }
     }
+    printf("queue search: %d match(es), ring at 0x%llx, %llu ms\n", hits, at, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000);
+    if (hits != 1) return;
+    // The ring size isn't known yet: map up to 1024 descriptors, less at the end of a part.
+    uint64_t len = 16384;
+    while (len > 4096 && !inRam(at, len)) len /= 2;
+    ringMem = guestMem(at, len); ring = (desc_t *)bytes(ringMem); pos = 0;
 }
 
 static int locate(uint64_t total, uint64_t mark) {
@@ -139,6 +155,7 @@ static void freeRanges(int k) {
                 int k = locate(total, mark);
                 if (k) {
                     located += total;
+                    for (int i = 0; i < k; i++) { desc_t *x = &ring[(pos + i) % (qsize ?: 1024)]; if (x->addr >= 4ull << 30) highBytes += x->len; }
                     if (useLib) freeRanges(k);
                     pos += k;
                     if (qsize) pos %= qsize;
@@ -154,17 +171,21 @@ static void spin(double s) { [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWit
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc < 5) { fprintf(stderr, "usage: %s KERNEL INITRD lib|control PRESSURE_MIB|frag [ORDER]\n", argv[0]); return 2; }
+        if (argc < 5) { fprintf(stderr, "usage: %s KERNEL INITRD lib|control PRESSURE_MIB|frag [ORDER [GUEST_MIB]]\n", argv[0]); return 2; }
         setvbuf(stdout, 0, _IOLBF, 0);
         useLib = !strcmp(argv[3], "lib");
         notify_register_check(VZUNMAP_NOTIFY, &token);
+        uint64_t ram = (argc > 6 ? strtoull(argv[6], NULL, 0) : 2048) << 20, low = MIN(ram, 3ull << 30);
+        part[parts].gpa = 0; part[parts++].len = low;
+        if (ram > low) { part[parts].gpa = 4ull << 30; part[parts++].len = ram - low; }
+        int fills = MAX(1, (int)(ram >> 31)); // 1500 MiB each, about 3/4 of guest RAM
         VZVirtualMachineConfiguration *c = [VZVirtualMachineConfiguration new];
         VZLinuxBootLoader *b = [[VZLinuxBootLoader alloc] initWithKernelURL:[NSURL fileURLWithPath:@(argv[1])]];
         b.initialRamdiskURL = [NSURL fileURLWithPath:@(argv[2])];
-        b.commandLine = [@"console=hvc0 rdinit=/init quiet panic=1" stringByAppendingFormat:@"%@%@", strcmp(argv[4], "frag") ? @"" : @" fragtest", argc > 5 ? [NSString stringWithFormat:@" page_reporting.page_reporting_order=%s", argv[5]] : @""];
+        b.commandLine = [@"console=hvc0 rdinit=/init quiet panic=1" stringByAppendingFormat:@" fills=%d%@%@", fills, strcmp(argv[4], "frag") ? @"" : @" fragtest", argc > 5 ? [NSString stringWithFormat:@" page_reporting.page_reporting_order=%s", argv[5]] : @""];
         c.bootLoader = b;
         c.CPUCount = 4;
-        c.memorySize = RAM;
+        c.memorySize = ram;
         NSPipe *in = [NSPipe pipe], *out = [NSPipe pipe];
         VZVirtioConsoleDeviceSerialPortConfiguration *s = [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
         s.attachment = [[VZFileHandleSerialPortAttachment alloc] initWithFileHandleForReading:in.fileHandleForReading fileHandleForWriting:out.fileHandleForWriting];
@@ -218,14 +239,16 @@ int main(int argc, char **argv) {
         snap("after load with checksums");
         if (!wait(@"@READY", 60)) return 1;
         settle();
-        snap("guest wrote 1500 MiB, freed");
+        printf("guest writes %d x 1500 MiB\n", fills);
+        snap("guest wrote, freed");
         if (atoi(argv[4])) {
             printf("%s\n", sh([NSString stringWithFormat:@"./squeeze %s 10", argv[4]]).UTF8String);
             snap("after host pressure");
         }
         [in.fileHandleForWriting writeData:[@"go\n" dataUsingEncoding:NSUTF8StringEncoding]];
         if (!wait(@"@DONE", 60)) return 1;
-        snap("guest wrote 1500 MiB again");
+        snap("guest wrote again");
+        printf("reported at or above 4 GiB: %llu MiB\n", highBytes >> 20);
         for (NSString *l in [log componentsSeparatedByString:@"\n"]) if ([l containsString:@"@"] || [l containsString:@"FAIL"]) printf("guest: %s\n", l.UTF8String);
         printf("reports %llu, not located %llu, library: failed %llu, timeouts %llu, average wait %llu us\n", reports, unlocated, failed, timeouts, reports ? waitNs / reports / 1000 : 0);
         [vm stopWithCompletionHandler:^(NSError *e) { exit(0); }];

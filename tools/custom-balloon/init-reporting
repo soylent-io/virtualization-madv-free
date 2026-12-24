@@ -5,7 +5,9 @@ busybox mount -t proc proc /proc; busybox mount -t sysfs sys /sys; busybox mount
 busybox mount -t tmpfs tmp /tmp
 exec </dev/hvc0 >/dev/hvc0 2>&1
 busybox stty -echo
-fill() { busybox dd if=/dev/zero of=/dev/null bs=1500M count=1 2>/dev/null || echo "@fill FAILED"; }
+fills=$(busybox sed 's/.*fills=\([0-9]*\).*/\1/' /proc/cmdline)
+# Each writer holds its 1500 MiB until the others are done, so together they use fills x 1500 MiB.
+fill() { for i in $(busybox seq $fills); do { busybox dd if=/dev/zero bs=1500M count=1 2>/dev/null || echo "@fill FAILED" >&2; } | { busybox sleep 4; busybox cat >/dev/null; } & done; wait; }
 busybox dd if=/dev/urandom of=/tmp/f bs=1M count=48 2>/dev/null
 busybox sha256sum /tmp/f > /tmp/s
 echo "@order $(busybox cat /sys/module/page_reporting/parameters/page_reporting_order)"
